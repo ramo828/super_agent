@@ -28,9 +28,10 @@ YUKLEME_HATALARI: list[str] = []
 _TIPLER = {str: "string", int: "integer", float: "number", bool: "boolean", dict: "object", list: "array"}
 
 # Var olan araçlar için grup bilgisi (şemaları tools.py'de aynen korunur)
-CEKIRDEK = {"mevcut_dosyalari_listele", "dosya_oku", "dosya_yaz", "klasor_olustur", "komut_calistir", "dosya_ara"}
+CEKIRDEK = {"mevcut_dosyalari_listele", "dosya_oku", "dosya_yaz", "klasor_olustur", "komut_calistir", "dosya_ara",
+            "surec_baslat", "surec_log", "surec_durum", "surec_durdur", "surec_girdi_gonder", "http_istek_stdlib"}
 # Bu gruplar her adımda gönderilir
-HER_ZAMAN = {"cekirdek", "hafiza"}
+HER_ZAMAN = {"cekirdek", "hafiza", "surec"}
 
 
 def _norm(m: str) -> str:
@@ -132,9 +133,18 @@ def _sarmala(fn):
                         v = False
                 elif ann is int and isinstance(v, str):
                     try:
-                        v = int(v)
+                        v = int(v.strip())
                     except ValueError:
-                        return json.dumps({"hata": f"{k} integer olmali, alindi: {v!r}"}, ensure_ascii=False)
+                        # "port 8000" / "8000sn" gibi: ilk tam sayıyı çek
+                        import re as _re
+                        m = _re.search(r"-?\d+", v)
+                        if m:
+                            try:
+                                v = int(m.group(0))
+                            except ValueError:
+                                return json.dumps({"hata": f"{k} integer olmali, alindi: {v!r}"}, ensure_ascii=False)
+                        else:
+                            return json.dumps({"hata": f"{k} integer olmali, alindi: {v!r}"}, ensure_ascii=False)
                 elif ann is float and isinstance(v, (str, int)):
                     try:
                         v = float(v)

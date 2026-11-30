@@ -28,7 +28,7 @@ _AD_STOP = {
     "arayuz", "arayüz", "qt", "qml", "python", "rust", "cpp", "c", "go", "node", "merhaba", "selam", "lutfen", "lütfen",
     "benim", "senin", "bana", "sen", "ben", "mesela", "ornek", "örnek", "yazilim", "yazılım", "program", "oyun",
     # Faz adlari asla klasor adi olamaz
-    "proje_yaz", "duzenle", "arastirma", "test_ve_debug", "dokumantasyon_pdf", "test", "debug", "pdf",
+    "proje_yaz", "duzenle", "arastirma", "test_ve_debug", "dokumantasyon_pdf", "sistem_gorevi", "test", "debug", "pdf",
 }
 
 _ISIM = r"[A-Za-z][A-Za-z0-9_-]{1,39}"
@@ -87,7 +87,7 @@ def proje_adi_cikar(istek: str) -> str | None:
 
 # Faz / jenerik adlar — klasör adı olarak reddedilir
 _FAZ_ADLARI = {
-    "proje_yaz", "duzenle", "arastirma", "test_ve_debug", "dokumantasyon_pdf",
+    "proje_yaz", "duzenle", "arastirma", "test_ve_debug", "dokumantasyon_pdf", "sistem_gorevi",
     "proje", "project", "app", "src", "tmp", "test", "new", "yeni",
 }
 
@@ -273,7 +273,7 @@ _SISTEM = (
     '  "ozet": 1 cümlelik görev özeti (Türkçe),\n'
     '  "sohbet": true yalnızca selam/teşekkür gibi iş içermeyen mesajsa, aksi halde false,\n'
     '  "proje_adi": kullanıcı açıkça ad verdiyse AYNEN o (a-z0-9_); vermediyse konudan kısa İngilizce/ASCII slug öner (pixel_art_64, todo_app). ASLA proje_yaz, duzenle, arastirma, test gibi faz adları kullanma. null yalnızca sohbetse,\n'
-    '  "fazlar": sıralı liste; yalnızca şunlardan: arastirma, proje_yaz, duzenle, test_ve_debug, dokumantasyon_pdf.\n'
+    '  "fazlar": sıralı liste; yalnızca şunlardan: arastirma, proje_yaz, duzenle, test_ve_debug, dokumantasyon_pdf, sistem_gorevi.\n      sistem_gorevi: kod/proje YAZMAYAN sistem/ağ komutları (izleme, paket yakalama, tarama, pentest, log takibi).\n'
     "      Kullanıcının İSTEMEDİĞİ fazı ekleme. 'bilmiyorsan/olursa internetten ara' KOŞULLU izindir: arastirma EKLEME.\n"
     "      Sıfırdan kod/proje isteniyorsa proje_yaz; mevcut projede değişiklik/düzeltme duzenle; derle/çalıştır/test test_ve_debug;\n"
     "      pdf/kitap/rapor isteniyorsa dokumantasyon_pdf,\n"

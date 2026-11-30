@@ -151,6 +151,32 @@ def _sistem_proje(spec: dict, kok: str) -> str:
     )
 
 
+def _sezgisel_yedek_plan(istek: str, maks: int = 7) -> list[dict]:
+    """İstek metnini eylemlere bölen sezgisel yedek (tek büyük adım değil)."""
+    t = (istek or "").lower()
+    adimlar = []
+    if re.search(r"\b(venv|sanal\s*ortam|virtualenv)\b", t) or re.search(r"\bpip\s+install|bağımlılık|bagimlilik|requirements\b", t):
+        adimlar.append("Proje klasöründe python3 -m venv .venv oluştur")
+        adimlar.append(".venv/bin/pip install ile bağımlılıkları kur (requirements.txt varsa ondan)")
+    if re.search(r"\b(uvicorn|flask|fastapi|sunucu|server|http\.server|npm\s+start|runserver)\b", t):
+        adimlar.append("surec_baslat ile sunucuyu arka planda başlat (hazir_port ile bekle)")
+    if re.search(r"\b(airodump|aireplay|tcpdump|nmap|pentest|deauth|monitor|yakala|dinle|izle)\b", t):
+        adimlar.append("surec_baslat ile izleme/yakalama sürecini başlat (hazir_mod=hemen)")
+        adimlar.append("İkinci bağımsız komutu surec_baslat veya komut_calistir ile çalıştır")
+        adimlar.append("surec_log ile logları oku; bitince surec_durdur")
+    if re.search(r"\b(istek|request|http|endpoint|/saat|curl|doğrula|dogrula)\b", t):
+        adimlar.append("http_istek_stdlib ile endpoint'e istek at ve yanıtı doğrula")
+        adimlar.append("surec_durdur ile sunucuyu kapat")
+    if re.search(r"\b(test|derle|build|pytest|çalıştır|calistir)\b", t) and not adimlar:
+        adimlar.append("proje_tani_ve_test_et veya komut_calistir ile derle/test et")
+    if re.search(r"\b(yaz|oluştur|olustur|kod)\b", t) and not any("dosya" in a for a in adimlar):
+        adimlar.insert(0, f"İstenen dosyaları oluştur: {istek[:120]}")
+    if not adimlar:
+        adimlar = [istek[:300]]
+    adimlar.append("Sonuçları özetle")
+    return plan_temizle(adimlar, maks=maks)
+
+
 def plan_olustur(kullanici_istegi: str, onceki_baglam=None, proje_ozeti: str | None = None,
                  hafiza_notlari: str | None = None, faz: str | None = None, spec: dict | None = None) -> list[dict]:
     """faz: None | 'arastirma' | 'proje' | 'duzenle' | 'test' | 'pdf'. spec: anlayici.gorev_coz çıktısı."""
@@ -170,7 +196,21 @@ def plan_olustur(kullanici_istegi: str, onceki_baglam=None, proje_ozeti: str | N
     konu = _konu_cikar(kullanici_istegi)
     kok = guvenli_proje_adi(kullanici_istegi, spec.get("proje_adi"))
 
-    if faz == "duzenle":
+    if faz == "sistem":
+        sistem = (
+            "Sistem/ağ görev planlayıcısısın. YALNIZCA JSON liste: [{\"id\":1,\"aciklama\":\"...\"}].\n"
+            "Kod/proje YAZMA. Komut ve süreç araçlarını kullan:\n"
+            "- Kısa komutlar: komut_calistir\n"
+            "- Uzun/izleme/yakalama/sunucu: surec_baslat (hazir_mod='hemen' — hazır sinyali olmayan komutlar için; "
+            "port açan servislerde hazir_port; log satırı bekliyorsan hazir_regex)\n"
+            "- Log oku: surec_log; durdur: surec_durdur; girdi: surec_girdi_gonder (etkilesimli=True gerekir)\n"
+            "- HTTP doğrulama: önce http_istek_stdlib; özel TLS/çok parçalı yükleme için curl\n"
+            "Her bağımsız arka plan işi AYRI adım olsun (ör. 1) airodump surec_baslat 2) aireplay komut 3) log oku). "
+            "Hepsini tek adıma sıkıştırma. En fazla 10 adım. sudo YOK."
+        )
+        user = f"Sistem/ağ isteği:\n{kullanici_istegi}\n"
+        maks, tur = 10, "sistem"
+    elif faz == "duzenle":
         sistem = ("Düzenleme planlayıcısısın. YALNIZCA JSON liste: [{\"id\":1,\"aciklama\":\"...\"}].\n"
                   "Mevcut dosyaları oku (dosya_oku), sonra metin_degistir/dosya_yaz ile YALNIZCA gerekli değişikliği yap. "
                   "Tüm projeyi baştan yazma. pdf_olustur yok. En fazla 6 adım.")
@@ -201,20 +241,72 @@ def plan_olustur(kullanici_istegi: str, onceki_baglam=None, proje_ozeti: str | N
             user += f"\nBağlam:\n{b}\n"
         maks, tur = 7, "genel"
 
+    def _normalize_plan_ham(ham):
+        """Tek nesne, sayılı anahtarlar, step/adim varyantları, string listesi, iç içe plan/steps."""
+        if ham is None:
+            return None
+        if isinstance(ham, list):
+            return ham
+        if isinstance(ham, str):
+            # satır satır adım
+            satirlar = [s.strip(" -*\t") for s in ham.splitlines() if s.strip()]
+            return satirlar if satirlar else None
+        if isinstance(ham, dict):
+            # {"1":"..","2":".."} veya {"adim":..}
+            for key in ("plan", "steps", "adimlar", "adımlar", "items"):
+                if key in ham and isinstance(ham[key], (list, dict, str)):
+                    return _normalize_plan_ham(ham[key])
+            # sayılı anahtarlar
+            sayisal = []
+            try:
+                keys = sorted((k for k in ham.keys() if str(k).isdigit()), key=lambda x: int(x))
+                if keys and len(keys) >= 1:
+                    for k in keys:
+                        sayisal.append(ham[k])
+                    return sayisal
+            except Exception:
+                pass
+            # tek adım nesnesi
+            if any(k in ham for k in ("aciklama", "adim", "step", "description")):
+                return [ham]
+            # değerler listesi
+            vals = list(ham.values())
+            if vals and all(isinstance(v, (str, dict)) for v in vals):
+                return vals
+        return None
+
     plan = None
+    plan_hata = None
+    ham_snippet = ""
     try:
         msg = ollama_chat(cfg.PLANNER_MODEL, [{"role": "system", "content": sistem}, {"role": "user", "content": user}],
                           temperature=0.1, json_modu=True)
-        ham = json_cikar(msg.get("content") or "", (list, dict))
-        if isinstance(ham, dict):  # {"plan":[...]} / {"adimlar":[...]}
-            ham = next((v for v in ham.values() if isinstance(v, list)), None)
+        ham_raw = msg.get("content") or ""
+        ham_snippet = ham_raw[:200]
+        ham = json_cikar(ham_raw, (list, dict))
+        ham = _normalize_plan_ham(ham)
         plan = plan_temizle(ham, "proje" if tur == "proje" else faz, maks) or None
-    except Exception:
+        if not plan and ham_raw.strip():
+            # İkinci deneme: json_modu kapalı, satır satır adım
+            msg2 = ollama_chat(cfg.PLANNER_MODEL, [
+                {"role": "system", "content": sistem + "\nJSON yerine her satıra bir adım yaz. Numara veya tire ile başla."},
+                {"role": "user", "content": user}],
+                temperature=0.1, json_modu=False)
+            ham2 = _normalize_plan_ham(msg2.get("content") or "")
+            plan = plan_temizle(ham2, "proje" if tur == "proje" else faz, maks) or None
+    except Exception as e:
         plan = None
+        plan_hata = f"{type(e).__name__}: {e}"
+
     if plan:
         return plan
 
-    # yedekler
+    # Yedek plana düşüldü — nedeni logla
+    import sys
+    neden = plan_hata or (f"ham={ham_snippet!r}" if ham_snippet else "boş/ayrıştırılamadı")
+    print(f"[planner] LLM plan başarısız ({neden}); yedek plana düşülüyor", file=sys.stderr)
+
+    # yedekler — çok adımlı sezgisel
     if tur == "arastirma":
         p = [f"web_ara: '{konu} nedir özellikleri' TR+EN", "web_getir ile 2 güvenilir kaynağı oku ve Türkçe özetle",
              f"ogren: '{konu}' kritik bulguları kaydet"]
@@ -225,4 +317,5 @@ def plan_olustur(kullanici_istegi: str, onceki_baglam=None, proje_ozeti: str | N
         return plan_temizle([f"dosya_oku ile ilgili dosyaları incele ve isteği uygula: {kullanici_istegi[:300]}"])
     if tur == "proje":
         return _yedek_plan(spec, kok)
-    return plan_temizle([kullanici_istegi[:300]])
+    # Genel: isteği eylemlere böl
+    return _sezgisel_yedek_plan(kullanici_istegi, maks)

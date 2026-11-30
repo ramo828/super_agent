@@ -154,6 +154,9 @@ def _faz_istek(faz: str, kullanici_istegi: str, onceki_ozet: str) -> str:
         return (f"{kullanici_istegi}\n\n[FAZ: duzenle] Mevcut projede metin_degistir/dosya_yaz ile değişiklik yap.\n{onceki_ozet[:1500]}")
     if faz == "test_ve_debug":
         return (f"{kullanici_istegi}\n\n[FAZ: test_ve_debug] proje_tani_ve_test_et veya komut_calistir ile derle/test et; hataları düzelt.")
+    if faz == "sistem_gorevi":
+        return (f"{kullanici_istegi}\n\n[FAZ: sistem_gorevi] Kod yazma. surec_baslat/komut_calistir/surec_log/surec_durdur/http_istek_stdlib kullan. "
+                "Uzun izleme için hazir_mod=hemen; her bağımsız süreç ayrı adım.")
     if faz == "dokumantasyon_pdf":
         return (f"{kullanici_istegi}\n\n[FAZ: dokumantasyon_pdf] pdf_olustur ile kılavuz/rapor üret.\nBağlam:\n{onceki_ozet[:2500]}")
     return kullanici_istegi
@@ -194,6 +197,20 @@ def super_agent(kullanici_istegi: str) -> str:
     if not session_mgr.current_session_id:
         session_mgr.create_session("Yeni Görev")
 
+    # Önceki oturumdan kalan süreçler (bir kez bildir)
+    if not getattr(session_mgr, "_surec_uyari_verildi", False):
+        try:
+            from .surec import onceki_oturum_sureclerini_yukle
+            canlilar = onceki_oturum_sureclerini_yukle()
+            if canlilar:
+                print(f"{C.SARI if hasattr(C,'SARI') else C.CYAN}[!] Önceki oturumdan hâlâ çalışan süreç(ler):{C.R}")
+                for k in canlilar:
+                    print(f"    id={k.get('id')} pid={k.get('pid')} komut={str(k.get('komut',''))[:80]}")
+                print("    Durdurmak için surec_durdur kullan veya /temizle surec")
+            session_mgr._surec_uyari_verildi = True
+        except Exception:
+            pass
+
     # 4GB VRAM: baslangicta hafif modelleri sec; agir yalnizca eskalasyonda
     model_secici.baslangic_modelleri_ayarla(kullanici_istegi)
 
@@ -227,7 +244,8 @@ def super_agent(kullanici_istegi: str) -> str:
         istek_f = _faz_istek(faz, kullanici_istegi, "\n".join(birikim[-6:]))
         haf = learner.hafiza_baglami(istek_f, session_mgr.current_session_id, session_mgr.pencere_baslangic_zamani())
         planner_faz = {"arastirma": "arastirma", "proje_yaz": "proje", "duzenle": "duzenle",
-                       "test_ve_debug": "test", "dokumantasyon_pdf": "pdf"}.get(faz)
+                       "test_ve_debug": "test", "dokumantasyon_pdf": "pdf",
+                       "sistem_gorevi": "sistem"}.get(faz)
 
         if faz == "test_ve_debug":
             dogrulama, ok = _self_healing(kullanici_istegi, proje_adi, onceki_baglam, kayitlar, derin=True, spec=spec, kok=kok)
@@ -350,7 +368,7 @@ def main():
 ║      Super Agent {VERSION}  ·  CLI          ║
 ╚══════════════════════════════════════════╝{C.R}
 {C.DIM}/gecmis /yeni /hafiza /durum /model /proje /temizle /oku /tara /ogren
-Dinamik zincir: arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_pdf
+Dinamik zincir: arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_pdf | sistem_gorevi
 Çıkış: çık | q{C.R}
 """)
     sid = session_mgr.devam_et_veya_olustur("Yeni Görev")

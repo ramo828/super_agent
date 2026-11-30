@@ -89,17 +89,7 @@ _IKILI_UZANTI = {
 _TOOL_ADLARI = {
     "klasor_olustur", "dosya_yaz", "dosya_oku", "dosya_sil", "dosya_ara", "metin_degistir",
     "komut_calistir", "web_ara", "web_getir", "mevcut_dosyalari_listele", "kod_ara", "proje_yaz",
-}
-
-
-_IKILI_UZANTI = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf", ".zip", ".gz", ".tar",
-    ".7z", ".rar", ".exe", ".dll", ".so", ".dylib", ".o", ".a", ".pyc", ".pyo", ".class",
-    ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".wav", ".avi", ".mkv", ".bin", ".dat",
-}
-_TOOL_ADLARI = {
-    "klasor_olustur", "dosya_yaz", "dosya_oku", "dosya_sil", "dosya_ara", "metin_degistir",
-    "komut_calistir", "web_ara", "web_getir", "mevcut_dosyalari_listele", "kod_ara", "proje_yaz",
+    "surec_baslat", "surec_log", "surec_durum", "surec_durdur", "http_istek_stdlib",
 }
 
 
@@ -125,17 +115,6 @@ def dosya_yaz(dosya_yolu: str, icerik: str, ekle: bool = False) -> str:
             "ikili_koruma": True,
         })
     
-    low_path = str(dosya_yolu).lower().replace("\\", "/")
-    low_ic = (icerik or "").lower()
-    pixel_ctx = any(k in low_path for k in ("pixel", "kedi", "cat", "heart", "ayi", "bear", "sprite"))
-    if pixel_ctx and ("pyqt" in low_ic or "pyside" in low_ic):
-        return _json({
-            "hata": "Pixel art projesinde PyQt/PySide yasak. Pillow ile PNG uret. "
-                    "python3 -m venv .venv && .venv/bin/pip install pillow && .venv/bin/python main.py",
-            "basarili": False,
-            "yanlis_yigin": "pyqt",
-        })
-
     st = icerik.lstrip()
     if st.startswith('{"name"') and '"arguments"' in st[:400]:
         return _json({"hata": "icerik bir araç çağrısı JSON'u gibi görünüyor; dosyanın GERÇEK içeriğini ver."})
@@ -224,39 +203,120 @@ def _kirp(metin: str, n: int) -> str:
     return metin[:bas] + f"\n…[{len(metin) - n} karakter atlandı]…\n" + metin[-(n - bas):]
 
 
-def komut_calistir(komut: str, zaman_asimi: int = 0) -> str:
-    """Kabuk komutu çalıştırır. sudo/paket kurulumu/GUI-etkileşimli programlar için KULLANMA."""
+def _aktif_proje_cwd() -> Path:
+    """Aktif proje klasörü; yoksa PROJECT_ROOT."""
+    try:
+        from .anlayici import aktif_proje_oku
+        bil = aktif_proje_oku() or {}
+        yol = bil.get("yol") or bil.get("ad")
+        if yol:
+            p = Path(yol)
+            if not p.is_absolute():
+                p = config.PROJECT_ROOT / p
+            if p.is_dir():
+                return p.resolve()
+    except Exception:
+        pass
+    return Path(config.PROJECT_ROOT).resolve()
+
+
+def _venv_yollari_rewrite(komut: str, cwd: Path) -> str:
+    """source .venv/bin/activate sonraki çağrıya taşınmaz; aynı komut içinde kalırsa sorun yok.
+    Açık .venv/bin/python|pip|uvicorn tercih edilir.
+    """
+    venv = cwd / ".venv"
+    if not (venv / "bin").is_dir():
+        return komut
+    if ".venv/bin/" in komut or str(venv) in komut:
+        return komut
+    if re.search(r"\bsource\s+.*activate\b", komut) or re.search(r"\.\s+.*activate\b", komut):
+        return komut
+
+    def _degistir(m):
+        return str(venv / "bin" / m.group(1))
+
+    return re.sub(r"(?<![/\w.])(pip3?|python3?|uvicorn)\b", _degistir, komut)
+
+
+def komut_calistir(komut: str, zaman_asimi: int = 0, cwd: str = "") -> str:
+    """Kabuk komutu çalıştırır. Sunucu/uzun süreçler için surec_baslat kullan.
+    cwd: varsayılan aktif proje klasörü. venv için .venv/bin/python kullan; activate'e güvenme.
+    """
+    from .surec import sunucu_komutu_mu
+
     neden = komut_tehlikeli_mi(komut or "")
     if neden:
         return _json({"hata": f"Bu komut güvenlik nedeniyle engellendi: {neden}", "engellendi": True})
+
+    if sunucu_komutu_mu(komut or ""):
+        return _json({
+            "hata": "Bu komut uzun süre çalışan bir sunucu/servis. "
+                    "komut_calistir yerine surec_baslat kullan "
+                    "(hazir_port veya hazir_regex ile hazır olmayı bekle, sonra http_istek at, bitince surec_durdur).",
+            "sunucu_komutu": True,
+            "komut": komut,
+            "onerilen_arac": "surec_baslat",
+        })
+
     try:
         zaman_asimi = int(zaman_asimi or config.KOMUT_ZAMAN_ASIMI)
     except (TypeError, ValueError):
         zaman_asimi = config.KOMUT_ZAMAN_ASIMI
     zaman_asimi = max(1, min(zaman_asimi, 900))
+
+    if cwd and str(cwd).strip():
+        cwd_path = Path(cwd).expanduser()
+        if not cwd_path.is_absolute():
+            cwd_path = config.PROJECT_ROOT / cwd_path
+        cwd_path = cwd_path.resolve()
+    else:
+        cwd_path = _aktif_proje_cwd()
+    if not cwd_path.is_dir():
+        return _json({"hata": f"cwd bulunamadı: {cwd_path}"})
+
+    komut = _venv_yollari_rewrite(komut or "", cwd_path)
+
     env = os.environ.copy()
-    env.update({"DEBIAN_FRONTEND": "noninteractive", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat", "TERM": "dumb"})
+    env.update({
+        "DEBIAN_FRONTEND": "noninteractive",
+        "GIT_TERMINAL_PROMPT": "0",
+        "PAGER": "cat",
+        "TERM": "dumb",
+        "PYTHONUNBUFFERED": "1",
+    })
+    venv_bin = cwd_path / ".venv" / "bin"
+    if venv_bin.is_dir():
+        env["PATH"] = str(venv_bin) + os.pathsep + env.get("PATH", "")
+        env["VIRTUAL_ENV"] = str(cwd_path / ".venv")
+
     proc = None
     try:
         proc = subprocess.Popen(
             ["/bin/bash", "-o", "pipefail", "-c", komut],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            cwd=str(config.PROJECT_ROOT), env=env, start_new_session=True,
+            cwd=str(cwd_path), env=env, start_new_session=True,
         )
         try:
             out, err = proc.communicate(timeout=zaman_asimi)
-            return _json({"komut": komut, "cikis_kodu": proc.returncode,
-                          "stdout": _kirp(out or "", 6000), "stderr": _kirp(err or "", 3000)})
+            return _json({
+                "komut": komut, "cwd": str(cwd_path), "cikis_kodu": proc.returncode,
+                "stdout": _kirp(out or "", 6000), "stderr": _kirp(err or "", 3000),
+            })
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except Exception:
                 proc.kill()
             out, err = proc.communicate()
-            return _json({"komut": komut, "cikis_kodu": 124, "zaman_asimi": True,
-                          "stdout": _kirp(out or "", 3000), "stderr": _kirp(err or "", 1500),
-                          "ipucu": f"{zaman_asimi}sn içinde bitmedi (GUI/etkileşimli/sonsuz döngü olabilir). "
-                                   "Uygulamayı çalıştırma; derleyip doğrula."})
+            return _json({
+                "komut": komut, "cwd": str(cwd_path), "cikis_kodu": 124, "zaman_asimi": True,
+                "stdout": _kirp(out or "", 3000), "stderr": _kirp(err or "", 1500),
+                "ipucu": (
+                    f"{zaman_asimi}sn içinde bitmedi. Sunucu/servis ise surec_baslat kullan; "
+                    "GUI/etkileşimli ise çalıştırma, derleyip doğrula. "
+                    "Aynı komutu tekrar deneme — arka plan aracı kullan."
+                ),
+            })
     except Exception as e:
         if proc is not None:
             try:
@@ -299,7 +359,7 @@ TOOLS = [
     {"type": "function", "function": {"name": "dosya_oku", "description": "Dosya okur. satir_sayisi=0 ile tamamını okur.", "parameters": {"type": "object", "properties": {"dosya_yolu": {"type": "string"}, "satir_baslangic": {"type": "integer"}, "satir_sayisi": {"type": "integer"}}, "required": ["dosya_yolu"]}}},
     {"type": "function", "function": {"name": "dosya_yaz", "description": "Dosyaya TAM içeriği yazar (yer tutucu/'geri kalan kod' yazma). Klasör yoksa oluşturur.", "parameters": {"type": "object", "properties": {"dosya_yolu": {"type": "string"}, "icerik": {"type": "string"}, "ekle": {"type": "boolean"}}, "required": ["dosya_yolu", "icerik"]}}},
     {"type": "function", "function": {"name": "klasor_olustur", "description": "Bir veya birden fazla klasör oluşturur (virgülle ayrılmış). Her yolu doğrular. Göreli yollar çalışma dizinine bağlanır. Literal 'klasor' reddedilir.", "parameters": {"type": "object", "properties": {"klasor_yolu": {"type": "string", "description": "Gerçek klasör yolu veya virgülle ayrılmış yollar (ör: 'proje, proje/src')."}}, "required": ["klasor_yolu"]}}},
-    {"type": "function", "function": {"name": "komut_calistir", "description": "Kabuk komutu çalıştırır (derleme, test, grep, sed, find...). sudo/paket kurulumu YOK; GUI veya etkileşimli program çalıştırma (zaman aşımına uğrar). Eksik paketi kurma, kullanıcıya bildir.", "parameters": {"type": "object", "properties": {"komut": {"type": "string"}, "zaman_asimi": {"type": "integer"}}, "required": ["komut"]}}},
+    {"type": "function", "function": {"name": "komut_calistir", "description": "Kısa kabuk komutu (derleme, test, pip install...). Sunucu/uvicorn/flask/npm start için KULLANMA — surec_baslat kullan. venv için .venv/bin/python|.venv/bin/pip kullan; source activate sonraki çağrıya taşınmaz. cwd varsayılan aktif proje.", "parameters": {"type": "object", "properties": {"komut": {"type": "string"}, "zaman_asimi": {"type": "integer"}, "cwd": {"type": "string", "description": "Çalışma dizini (varsayılan: aktif proje)"}}, "required": ["komut"]}}},
     {"type": "function", "function": {"name": "dosya_ara", "description": "Dosya adı arar (glob deseni).", "parameters": {"type": "object", "properties": {"klasor": {"type": "string"}, "desen": {"type": "string"}}, "required": ["desen"]}}},
 ]
 

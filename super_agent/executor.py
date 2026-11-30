@@ -35,7 +35,8 @@ def _yapilandirilmis_ozet(ad: str, sonuc_metin: str) -> str:
     try:
         data = json.loads(s)
         if isinstance(data, dict):
-            for k in ("dosya", "dosya_yolu", "klasor", "proje", "basarili", "hata", "ozet", "komut", "cikis_kodu", "diller"):
+            for k in ("dosya", "dosya_yolu", "klasor", "proje", "basarili", "hata", "ozet", "komut", "cikis_kodu", "diller",
+                      "surec_id", "pid", "port", "hazir", "calisiyor", "durduruldu", "gonderildi"):
                 if k in data and data[k] not in (None, ""):
                     parcalar.append(f"{k}={str(data[k])[:120]}")
             if isinstance(data.get("hatalar"), list) and data["hatalar"]:
@@ -77,6 +78,10 @@ def _arastirma_adimi_mi(aciklama: str) -> bool:
     t = (aciklama or "").lower()
     if _pdf_adimi_mi(aciklama):
         return False
+    # surec/komut ağırlıklı adımlar araştırma değil
+    if any(k in t for k in ("surec_baslat", "surec_log", "surec_durdur", "surec_girdi", "komut_calistir",
+                            "airodump", "aireplay", "tcpdump", "nmap", "http_istek")):
+        return False
     return any(k in t for k in ("web_ara", "web_getir", "ara ", "araştır", "arastir", "kaynak", "özetle", "ozetle"))
 
 
@@ -86,10 +91,14 @@ def _form_adimi_mi(aciklama: str) -> bool:
 
 
 def _kod_adimi_mi(aciklama: str) -> bool:
-    """Dosya/klasör/komut işi içeren (araç çağırması ZORUNLU) adım mı?"""
+    """Dosya/klasör/komut/süreç işi içeren (araç çağırması ZORUNLU) adım mı?"""
     t = (aciklama or "").lower()
-    return bool(re.search(r"dosya_yaz|klasor_olustur|klasör|klasor|komut_calistir|metin_degistir|dosya_oku|\byaz\b|oluştur|olustur|"
-                          r"derle|çalıştır|calistir|\.\w{1,5}\b", t)) and not _arastirma_adimi_mi(aciklama) and not _pdf_adimi_mi(aciklama)
+    return bool(re.search(
+        r"dosya_yaz|klasor_olustur|klasör|klasor|komut_calistir|metin_degistir|dosya_oku|"
+        r"surec_baslat|surec_log|surec_durdur|surec_girdi|http_istek|"
+        r"\byaz\b|oluştur|olustur|derle|çalıştır|calistir|\.\w{1,5}\b|"
+        r"airodump|aireplay|tcpdump|nmap|pentest|izle|yakala",
+        t)) and not _arastirma_adimi_mi(aciklama) and not _pdf_adimi_mi(aciklama)
 
 
 _RED_RE = re.compile(r"(özür dilerim|ozur dilerim|yeterli değil|yeterli degil|lütfen (daha fazla|ilk adımı|projeyi)|"
@@ -192,8 +201,14 @@ def _sistem_prompt(spec: dict | None, kok: str | None, kod: bool, arastirma: boo
             "- Dosyalar birbiriyle tutarlı olsun (qml/resource yolları, hedef adları, include'lar).\n"
             "- sudo/paket kurulumu YAPMA; eksik paketi çalışmayı bırakmadan sonucta bildir.\n"
             "- GUI/etkileşimli programı çalıştırma; derleme/sözdizimi denetimi yap.\n"
-            "- klasor_olustur'a ASLA 'klasor', 'folder', 'proje_yaz', 'duzenle' yazma; konuya uygun ad (pixel_art_64).\n- İstek 64x64 pixel art / çizim / karakter ise GERÇEK kod yaz (PIL Image.new/putpixel veya numpy). Sadece print/emoji YASAK. PyQt/PySide YASAK. Mutlaka: python3 -m venv .venv; .venv/bin/pip install pillow; .venv/bin/python ile calistir; PNG olusana kadar bitirme.\n"
+            "- klasor_olustur'a ASLA 'klasor', 'folder', 'proje_yaz', 'duzenle' yazma; konuya uygun gerçek ad kullan.\n"
+            "- venv: source activate SONRAKİ çağrıya taşınmaz. Her zaman .venv/bin/python, .venv/bin/pip, .venv/bin/uvicorn kullan.\n"
+            "- uvicorn/flask/npm start/http.server gibi sunucular için komut_calistir KULLANMA → surec_baslat (hazir_port), sonra http_istek_stdlib, bitince surec_durdur.\n"
+            "- İzleme/yakalama (airodump, tcpdump, ping, tail -f, curl -N): surec_baslat(hazir_mod='hemen'); port/log bekleyen servislerde hazir_port/hazir_regex.\n"
+            "- HTTP doğrulama: önce http_istek_stdlib; özel başlık/TLS/çok parçalı için curl.\n"
+            "- Etkileşimli konsol (nc, REPL): surec_baslat(etkilesimli=True) + surec_girdi_gonder.\n"
             "- Hedef dosya zaten varsa ve küçük değişiklik gerekiyorsa metin_degistir kullan.\n"
+            "- Spec/kısıtlarda yasaklanan yığın (ör. PyQt) kullanılmaz.\n"
         )
     if arastirma:
         p.append("ARAŞTIRMA: yalnızca web_ara, web_getir, hatirla, ogren, belge_oku. pdf_olustur ve tarayici_* YASAK.\n")
@@ -223,6 +238,13 @@ def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = Non
     user_content = f"Adım:\n{aciklama}\n"
     if context:
         user_content += f"\nÖnceki adımların sonuçları:\n{context}"
+    try:
+        from .surec import calisan_surec_ozeti
+        so = calisan_surec_ozeti()
+        if so:
+            user_content += f"\n\n{so}\n"
+    except Exception:
+        pass
     if kod and kok:
         d = dizin_ozeti(kok, 25)
         if d:
@@ -270,12 +292,26 @@ def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = Non
     cozulmemis: dict[str, dict] = {}
     ayni_hata: dict[str, int] = {}
     uyari_sayisi = 0
+    zaman_asimli_imzalar: set[str] = set()
+    adim_t0 = time.time()
+    ADIM_DUVAR_SN = int(getattr(cfg, "ADIM_DUVAR_SN", 300))
+    ARAC_DUVAR_SN = int(getattr(cfg, "ARAC_DUVAR_SN", 120))
 
     def ozet_uret(metin: str) -> str:
         parca = son_sonuclar[-4:]
         return (" | ".join(parca) if parca else (metin.strip() or "Adım tamamlandı."))[:700]
 
+    def _temizle_surecler():
+        try:
+            from .surec import tum_surecleri_temizle
+            tum_surecleri_temizle()
+        except Exception:
+            pass
+
     for _tur in range(cfg.MAX_EXECUTOR_ADIM):
+        if time.time() - adim_t0 > ADIM_DUVAR_SN:
+            _temizle_surecler()
+            return f"Adım duvar saati aşıldı ({ADIM_DUVAR_SN}sn). " + ozet_uret(""), False
         try:
             msg = ollama_chat(cfg.EXECUTOR_MODEL, mesajlar, tools=secili_araclar, temperature=0.08)
         except Exception as e:
@@ -402,6 +438,20 @@ def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = Non
                 args.setdefault("baslik", "El Kitabı")
                 pdf_cagrildi = True
 
+            imza_c = _cagri_imza(ad, args)
+            if imza_c in zaman_asimli_imzalar:
+                sonuc = json.dumps({
+                    "hata": "Bu komut daha önce zaman aşımına uğradı; tekrar edilmedi. "
+                            "Sunucu ise surec_baslat kullan.",
+                    "atlandi": True,
+                    "onerilen_arac": "surec_baslat",
+                }, ensure_ascii=False)
+                mesajlar.append({"role": "tool", "content": sonuc, "tool_name": ad})
+                son_sonuclar.append(_yapilandirilmis_ozet(ad, sonuc))
+                arac_sayisi += 1
+                cozulmemis[imza_c] = {"ad": ad, "sonuc": "zaman aşımı tekrarı engellendi"}
+                continue
+
             print(f"    → {ad}({ {k: (str(v)[:70] + '…' if len(str(v)) > 70 else v) for k, v in args.items()} })")
             fonksiyon = TOOL_MAP.get(ad)
             t_bas = time.time()
@@ -427,12 +477,21 @@ def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = Non
 
             try:
                 d = json.loads(str(sonuc))
-                if isinstance(d, dict) and d.get("hata"):
-                    hi = f"{ad}:{str(d['hata'])[:120]}"
-                    ayni_hata[hi] = ayni_hata.get(hi, 0) + 1
-                    if ayni_hata[hi] >= 2:
-                        d["uyari"] = "Aynı hata tekrarlandı. Farklı argüman veya farklı araç dene."
+                if isinstance(d, dict):
+                    if d.get("zaman_asimi") or d.get("cikis_kodu") == 124:
+                        imza = _cagri_imza(ad, args)
+                        zaman_asimli_imzalar.add(imza)
+                        d["uyari"] = (
+                            "Bu komut zaman aşımına uğradı. Aynı komutu tekrar ÇALIŞTIRMA. "
+                            "Sunucu/servis ise surec_baslat kullan; aksi halde komutu böl veya derleme ile doğrula."
+                        )
                         sonuc = json.dumps(d, ensure_ascii=False)
+                    if d.get("hata"):
+                        hi = f"{ad}:{str(d['hata'])[:120]}"
+                        ayni_hata[hi] = ayni_hata.get(hi, 0) + 1
+                        if ayni_hata[hi] >= 2:
+                            d["uyari"] = "Aynı hata tekrarlandı. Farklı argüman veya farklı araç dene."
+                            sonuc = json.dumps(d, ensure_ascii=False)
             except Exception:
                 pass
 
@@ -457,4 +516,5 @@ def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = Non
         if tekrar_var or arac_sayisi >= 12:
             return ozet_uret("") + (" | Çözülmemiş hatalar var." if cozulmemis else ""), (not cozulmemis and basarili_arac > 0)
 
+    _temizle_surecler()
     return f"Maksimum adım. {ozet_uret('')}", (not cozulmemis and basarili_arac > 0)

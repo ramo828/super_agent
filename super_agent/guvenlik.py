@@ -1,10 +1,16 @@
 """Komut ve yol güvenliği (tek yer, bağımlılıksız).
 
 2.9.0:
-- sudo/su/pkexec/doas agent tarafından çalıştırılamaz (log'da parola istemi ve `sudo kill -9` görüldü)
-- Her kabuk parçası (; && || | satır) AYRI denetlenir (eski sürümde izinli bir önek tüm listeyi atlatıyordu)
-- `rm -rf /tmp/x` gibi meşru komutlar artık yanlışlıkla engellenmez; `rm -fr ~`, `rm -rf $HOME` artık engellenir
-- Agent kendi kaynak kodunu (super_agent/) ve hafızasını (sessions/) yazma araçlarıyla bozamaz
+- sudo/su/pkexec/doas agent tarafından çalıştırılamaz
+- Her kabuk parçası (; && || | satır) AYRI denetlenir
+- `rm -rf /tmp/x` meşru; `rm -fr ~`, `rm -rf $HOME` engellenir
+- Agent kendi kaynak/hafıza dizinine yazamaz
+
+2.10.0:
+- Tek `&`, `$( )`, backtick, `<( )`, `xargs`, `find -exec/-delete`, `eval`, iç içe `bash -c`,
+  heredoc içindeki komutlar da parçalanıp denetlenir.
+- Meşru `cmd &` (arka plan) ve `$(pwd)` gibi zararsız alt komutlar yanlışlıkla engellenmez;
+  tehlikeli çekirdek komut alt ifadede de yakalanır.
 """
 from __future__ import annotations
 
@@ -23,7 +29,61 @@ _SARMALAYICI = {"env", "nohup", "time", "nice", "ionice", "command", "exec", "ti
 
 
 def _kabuk_parcalari(komut: str) -> list[str]:
-    return [p.strip() for p in re.split(r"\|\||&&|[;|\n]", komut) if p.strip()]
+    """; && || | newline ve tek & ile ayır. Tırnak içi ayırıcılar korunmaz (şüphede parçala)."""
+    # Önce tırnak dışındaki ayırıcıları kaba şekilde böl
+    parcalar = []
+    buf = []
+    i, n = 0, len(komut)
+    quote = None
+    while i < n:
+        c = komut[i]
+        # ters eğik çizgiyle kaçırılmış ayraç: \; \& \| — ayraç sayma
+        if c == "\\" and i + 1 < n:
+            buf.append(c)
+            buf.append(komut[i + 1])
+            i += 2
+            continue
+        if quote:
+            buf.append(c)
+            if c == quote and (quote != '"' or (i > 0 and komut[i - 1] != "\\")):
+                quote = None
+            i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            buf.append(c)
+            i += 1
+            continue
+        if c == "\n" or c == ";":
+            parcalar.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        if c == "&" and (i + 1 >= n or komut[i + 1] != "&"):
+            parcalar.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        if c == "&" and i + 1 < n and komut[i + 1] == "&":
+            parcalar.append("".join(buf).strip())
+            buf = []
+            i += 2
+            continue
+        if c == "|" and i + 1 < n and komut[i + 1] == "|":
+            parcalar.append("".join(buf).strip())
+            buf = []
+            i += 2
+            continue
+        if c == "|":
+            parcalar.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        buf.append(c)
+        i += 1
+    if buf:
+        parcalar.append("".join(buf).strip())
+    return [p for p in parcalar if p]
 
 
 def _tokenlar(parca: str) -> list[str]:
@@ -71,10 +131,27 @@ def _rm_tehlikeli(tok: list[str]) -> str | None:
     return None
 
 
+def _alt_komutlar(metin: str) -> list[str]:
+    """$(...), `...`, <(...), process substitution ve heredoc gövdelerini çıkar."""
+    bulunan = []
+    for m in re.finditer(r"\$\(([^)]*)\)", metin):
+        bulunan.append(m.group(1))
+    for m in re.finditer(r"`([^`]*)`", metin):
+        bulunan.append(m.group(1))
+    for m in re.finditer(r"<\(([^)]*)\)", metin):
+        bulunan.append(m.group(1))
+    # heredoc: <<EOF ... EOF
+    for m in re.finditer(r"<<[-]?\s*['\"]?(\w+)['\"]?\s*\n(.*?)\n\1\b", metin, re.S):
+        bulunan.append(m.group(2))
+    return bulunan
+
+
 def komut_tehlikeli_mi(komut: str, _derinlik: int = 0) -> str | None:
     """Tehlikeliyse nedenini (str), değilse None döner."""
     if not komut or not komut.strip():
         return "boş komut"
+    if _derinlik > 4:
+        return "çok derin iç içe kabuk"
     k = komut.strip()
     if re.search(r":\s*\(\s*\)\s*\{.*\}\s*;\s*:", k):
         return "fork bomb"
@@ -82,6 +159,12 @@ def komut_tehlikeli_mi(komut: str, _derinlik: int = 0) -> str | None:
         return "doğrudan disk aygıtına yazma"
     if re.search(r"\b(curl|wget)\b[^|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", k):
         return "indirilen betiği doğrudan kabuğa verme (curl | sh)"
+    # Alt komut / process substitution / heredoc içini de denetle
+    if _derinlik < 4:
+        for alt in _alt_komutlar(k):
+            n = komut_tehlikeli_mi(alt, _derinlik + 1)
+            if n:
+                return f"alt komut: {n}"
     for parca in _kabuk_parcalari(k):
         tok = _sarmalayicilari_soy(_tokenlar(parca))
         if not tok:
@@ -118,6 +201,46 @@ def komut_tehlikeli_mi(komut: str, _derinlik: int = 0) -> str | None:
                 n = komut_tehlikeli_mi(tok[i + 1], _derinlik + 1)
                 if n:
                     return n
+        if ad == "eval":
+            arg = " ".join(tok[1:])
+            if arg:
+                n = komut_tehlikeli_mi(arg, _derinlik + 1)
+                if n:
+                    return f"eval: {n}"
+            else:
+                return "eval kullanımı"
+        if ad == "xargs":
+            # xargs sonrası komut da denetlenmeli
+            # xargs ... rm  → rm tehlikeli olabilir
+            rest = tok[1:]
+            # bayrakları atla
+            j = 0
+            while j < len(rest) and rest[j].startswith("-"):
+                j += 1
+            if j < len(rest):
+                n = komut_tehlikeli_mi(" ".join(rest[j:]), _derinlik + 1)
+                if n:
+                    return f"xargs: {n}"
+        if ad == "find":
+            joined = " ".join(tok)
+            # {} yer tutucusu: kapsam kullanıcı kontrolünde değil
+            if "{}" in joined and re.search(r"-exec\b|-ok\b", joined):
+                # -exec sonrası komutu ayrıca denetle
+                if "-exec" in tok:
+                    ix = tok.index("-exec")
+                    n = komut_tehlikeli_mi(" ".join(tok[ix + 1:]).replace("{}", "/tmp/x"), _derinlik + 1)
+                    if n:
+                        return f"find -exec: {n}"
+                # rm/chmod/chown/dd içeren -exec her zaman şüpheli
+                if re.search(r"-exec\s+(rm|chmod|chown|dd|mkfs|sh|bash)\b", joined, re.I):
+                    return "find -exec tehlikeli komut ({})"
+            if re.search(r"-delete\b", joined):
+                hedefler = [x for x in tok[1:] if not x.startswith("-") and x not in ("{}", ";", "+")]
+                if not hedefler or any(
+                    x in ("/", "/*", "~", "$HOME", ".") or x.startswith("/home") or x.startswith("/")
+                    for x in hedefler
+                ):
+                    return "find -delete tehlikeli/geniş hedef"
     return None
 
 

@@ -22,6 +22,7 @@ FAZLAR = (
     "duzenle",
     "test_ve_debug",
     "dokumantasyon_pdf",
+    "sistem_gorevi",
 )
 
 _KALIPLAR: dict[str, list[str]] = {
@@ -56,6 +57,17 @@ _KALIPLAR: dict[str, list[str]] = {
         r"\bpdf\b", r"\bkitap\b", r"\bel\s*kitab", r"\brapor\b",
         r"\bkullanım\s*kılavuz", r"\bkullanim\s*kilavuz", r"\bdokümantasyon\b", r"\bdokumantasyon\b",
         r"\bmanual\b", r"\bhandbook\b",
+    ],
+    "sistem_gorevi": [
+        r"\btara\b", r"\btaramak\b", r"\bizle\b", r"\byakala\b", r"\bdinle\b",
+        r"\bpaket\b", r"\ba[gğ]\b", r"\bnetwork\b", r"\bscan\b", r"\bcapture\b",
+        r"\bmonitor\b", r"\bhandshake\b", r"\bdeauth\b", r"\bpentest\b",
+        r"\bsızma\b", r"\bsizma\b", r"\bgüvenlik\s*test", r"\bguvenlik\s*test",
+        r"\bpenetrasyon\b", r"\bag\s*aray[uü]z", r"\bnetwork\s*interface\b", r"\bwlan\d*\b", r"\bmon\d*\b",
+        r"\bport\s*tara", r"\bnmap\b", r"\bairodump\b", r"\baireplay\b",
+        r"\btcpdump\b", r"\bwireshark\b", r"\btshark\b", r"\bairmon\b",
+        r"\blog\s*takip", r"\bsistem\s*bakım", r"\bsistem\s*bakim",
+        r"\bmonitor\s*mod", r"\bkablosuz\b", r"\bwifi\b", r"\bwireless\b",
     ],
 }
 
@@ -160,6 +172,7 @@ def faz_aciklama(faz: str) -> str:
         "duzenle": "Mevcut dosya/proje düzenleme",
         "test_ve_debug": "Derleme, test, hata ayıklama",
         "dokumantasyon_pdf": "PDF / kılavuz / rapor",
+        "sistem_gorevi": "Sistem/ağ komutları (izleme, tarama, yakalama, bakımlı süreçler)",
     }.get(faz, faz)
 
 

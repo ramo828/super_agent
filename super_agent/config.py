@@ -2,7 +2,7 @@ from pathlib import Path
 import os
 
 # Merkezi sürüm — her düzenleme turunda artırılır. main.py banner ve README bunu kullanır.
-VERSION = "2.9.6"
+VERSION = "2.11.0"
 
 # Tüm dosya/klasör işlemlerinin kökü (kullanıcı açıkça farklı bir yol vermedikçe)
 PROJECT_ROOT = Path.cwd().resolve()
@@ -37,6 +37,10 @@ ALLOW_SUDO = os.getenv("SUPER_AGENT_ALLOW_SUDO", "0") == "1"
 # Eski liste geriye dönük uyumluluk için kalır; asıl denetim tools._komut_tehlikeli_mi içindedir.
 DANGEROUS_COMMANDS = ["rm -rf /", "rm -rf /*", "mkfs", "dd if=", ":(){", "shutdown", "reboot", "sudo rm -rf"]
 KOMUT_ZAMAN_ASIMI = int(os.getenv("SUPER_AGENT_KOMUT_TIMEOUT", "60"))
+# 2.10.0: adım / araç duvar saati (sn)
+ADIM_DUVAR_SN = int(os.getenv("SUPER_AGENT_ADIM_DUVAR", "300"))
+MAX_SUREC = int(os.getenv("SUPER_AGENT_MAX_SUREC", "8"))
+ARAC_DUVAR_SN = int(os.getenv("SUPER_AGENT_ARAC_DUVAR", "120"))
 
 HISTORY_LIMIT = 30
 CONTEXT_TURNS = 8
@@ -74,7 +78,7 @@ OGRENME_MODELI = os.getenv("SUPER_AGENT_LEARN_MODEL", EXECUTOR_MODEL)
 
 WEB_TIMEOUT = 25
 WEB_MAKS_BAYT = 8_000_000
-WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) SuperAgent/2.9"
+WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) SuperAgent/2.11"
 DOKUMAN_MAKS_SAYFA = 60
 DOKUMAN_MAKS_SURE = 300
 EKLENTI_KLASORU = Path("eklentiler")
