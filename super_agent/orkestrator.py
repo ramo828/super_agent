@@ -1,10 +1,12 @@
-"""Canlı orkestratör (2.13.0): brief → graph → RunStore → graph_yurut.
+"""Canlı orkestratör (2.14.0).
 
-Bu modül super_agent() akışından çağrılır; ölü kod değildir.
+K6: llm_fn=None ve LLM yoksa BLOKE; şablon metin üretimde başarı sayılmaz.
+Resume brief.json'u ezmez. Yönlendirici sonucu llm çağrısına gider.
 """
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -12,43 +14,81 @@ from typing import Any, Callable
 from .brief import brief_cikar
 from .graph import graph_dogrula, graph_yurut, sablon_sec
 from .run_store import RunStore
-from .yonlendirici import yonlendir
 
 
-def _sahte_bolum_yaz(konu: str, baslik: str, hedef_kelime: int = 400) -> str:
-    """LLM yokken deterministik taslak (test/uçtan uca)."""
-    paragraflar = []
-    kalan = max(80, hedef_kelime)
-    i = 1
-    while kalan > 0:
-        p = (
-            f"{baslik} — bölüm parçası {i}. {konu} konusunda temel kavramlar, "
-            f"pratik örnekler ve dikkat edilmesi gerekenler ele alınır. "
-            f"Bu metin RunStore drafts altına yazılır ve denetim kapısından geçer."
-        )
-        paragraflar.append(p)
-        kalan -= len(p.split())
-        i += 1
-        if i > 12:
-            break
-    return f"## {baslik}\n\n" + "\n\n".join(paragraflar) + "\n"
+class LLMYok(Exception):
+    """Üretim yolunda LLM bağlanamadı — run blokelenir."""
+
+
+def _dogal_sira_anahtar(yol: Path) -> tuple:
+    """b1, b2, ... b10 doğal sıra (glob lexical değil)."""
+    m = re.search(r"(\d+)", yol.stem)
+    return (int(m.group(1)) if m else 10**9, yol.stem)
+
+
+def _baslik_uret(brief: dict, istek: str) -> str:
+    """Ham kullanıcı isteği kapak/başlık olmaz."""
+    ozet = (brief.get("ozet") or "").strip()
+    if ozet and len(ozet.split()) <= 12 and not any(
+        x in ozet.lower() for x in ("yaz", "pdf", "sayfa", "kitap yaz", "oluştur")
+    ):
+        return ozet[:80]
+    # konu tahmini: ilk anlamlı sözcükler
+    for ayir in (" hakkında", " üzerine", " ile ilgili", " about "):
+        if ayir in (istek or "").lower():
+            par = istek.split(ayir if ayir in istek else ayir.strip())[0]
+            par = re.sub(r"(?i)^(bana |lütfen |please )", "", par.strip())
+            if 2 <= len(par.split()) <= 8:
+                return par.strip()[:80]
+    tur = brief.get("gorev_turu") or "Belge"
+    return f"{tur.replace('_', ' ').title()}"
+
+
+def _llm_fn_uret(rol: str = "yazar_uzun"):
+    """yonlendirici + model_secici VRAM → gerçek ollama_chat sarmalayıcı."""
+    try:
+        from .yonlendirici import yonlendir
+        from .llm import ollama_chat, json_cikar
+        from . import model_secici
+        vram = float(getattr(model_secici, "VRAM_LIMIT_GB", 4.0) or 4.0)
+        sec = yonlendir(rol, vram_gb=vram)
+        model = sec.get("model") or "qwen2.5:7b"
+
+        def fn(sys_p: str, user_p: str, *, json_modu: bool = False):
+            msg = ollama_chat(
+                model,
+                [{"role": "system", "content": sys_p}, {"role": "user", "content": user_p}],
+                temperature=0.2 if rol != "elestirmen" else 0.1,
+                json_modu=json_modu,
+            )
+            content = msg.get("content") or ""
+            if json_modu:
+                return json_cikar(content, (dict, list)) or content
+            return content
+
+        fn.model = model  # type: ignore
+        fn.secim = sec  # type: ignore
+        return fn
+    except Exception as e:
+        raise LLMYok(str(e)) from e
 
 
 def dugum_calistir_fabrikasi(
     rs: RunStore,
     brief: dict,
-    llm_fn: Callable | None = None,
-    izin_profil: str = "yerel_buyuk_izinli",
+    llm_fn: Callable | None,
+    istek: str = "",
 ) -> Callable[[dict], tuple[bool, dict]]:
-    """Düğüm türü → gerçek iş. Çıktılar RunStore'a yazılır."""
-
-    konu = (brief.get("ozet") or "konu")[:80]
-    sayfa = int((brief.get("bicim_istegi") or {}).get("sayfa_sayisi") or 10)
     from .docspec import dogal_dilden_docspec, sayfa_kelime_butcesi
     from .arastirma import alt_soru_uret_sezgisel, not_olustur
 
-    spec = dogal_dilden_docspec(konu, brief.get("bicim_istegi"))
-    toplam_kelime = sayfa_kelime_butcesi(spec, sayfa, float((brief.get("bicim_istegi") or {}).get("gorsel_yogunlugu") or 0))
+    konu = _baslik_uret(brief, istek)
+    sayfa = int((brief.get("bicim_istegi") or {}).get("sayfa_sayisi") or 10)
+    spec = dogal_dilden_docspec(istek or konu, brief.get("bicim_istegi"))
+    toplam_kelime = sayfa_kelime_butcesi(
+        spec, sayfa, float((brief.get("bicim_istegi") or {}).get("gorsel_yogunlugu") or 0)
+    )
+    fake_isaret = bool(getattr(llm_fn, "fake", False)) if llm_fn else False
 
     def calistir(d: dict) -> tuple[bool, dict]:
         tur = d.get("tur") or ""
@@ -58,45 +98,49 @@ def dugum_calistir_fabrikasi(
 
         try:
             if tur in ("brief",):
-                rs.brief_yaz(brief)
+                # brief zaten yazıldı; dokunma
                 meta["ok"] = True
 
             elif tur in ("arastirma_plan", "alt_soru"):
-                qs = alt_soru_uret_sezgisel(konu, adet=12)
+                qs = None
                 if llm_fn:
                     try:
                         ham = llm_fn(
-                            "İngilizce 8-15 alt soru JSON listesi üret: [{\"alt_soru\",\"sorgular\":[]}]",
-                            f"Konu: {konu}",
+                            "İngilizce 8-15 alt soru üret. Yalnızca JSON liste: "
+                            '[{"alt_soru":"...","sorgular":["..."]}]',
+                            f"Konu: {konu}\nİstek özeti: {(brief.get('ozet') or '')[:200]}",
+                            json_modu=True,
                         )
                         if isinstance(ham, list) and ham:
                             qs = ham
-                    except Exception:
-                        pass
+                        elif isinstance(ham, dict) and isinstance(ham.get("sorular"), list):
+                            qs = ham["sorular"]
+                    except Exception as e:
+                        meta["llm_alt_soru_hata"] = str(e)
+                if not qs:
+                    qs = alt_soru_uret_sezgisel(konu, adet=12)
+                    meta["yedek"] = "sezgisel_alt_soru"
+                    rs.log("uyari", {"olay": "sezgisel_alt_soru_kullanildi"})
                 yol = rs.not_yaz("alt_sorular", {"sorular": qs, "dil": "en"})
                 meta["cikti"] = str(yol)
                 meta["adet"] = len(qs)
 
             elif tur in ("arastirma",):
-                # Ağ yoksa dürüst uyarı + eğitim notu
-                uyari = "araştırma yapılamadı (ağ/LLM yok), eğitim bilgisiyle yazılıyor, doğrulanmadı"
-                n = not_olustur(
-                    f"{konu} overview",
-                    f"{konu} hakkında genel bilgilendirme notu.",
-                    f"{konu} core concepts",
-                    "about:blank",
+                # Ağ yok / LLM yok: sahte about:blank not YAZMA — dürüst uyarı
+                uyari = (
+                    "araştırma yapılamadı (ağ veya LLM kaynak getirmedi); "
+                    "içerik doğrulanmamış sayılır"
                 )
-                n["kaynaksiz"] = True
-                n["uyari"] = uyari
-                rs.not_yaz("n01", n)
                 rs.cikti_yaz("arastirma_uyari.txt", uyari)
+                # boş sources
+                (rs.root / "sources.json").write_text("[]", encoding="utf-8")
                 meta["uyari"] = uyari
-                meta["notes"] = 1
+                meta["notes"] = 0
+                meta["kaynaksiz"] = True
 
             elif tur in ("plan_iskelet", "iskelet"):
-                # Basit iskelet
                 bolumler = []
-                hedef_b = max(3, min(sayfa // 2, 15))
+                hedef_b = max(3, min(max(sayfa // 2, 3), 15))
                 kelime_b = max(200, toplam_kelime // hedef_b)
                 for i in range(1, hedef_b + 1):
                     bolumler.append({
@@ -105,11 +149,19 @@ def dugum_calistir_fabrikasi(
                         "hedef_kelime": kelime_b,
                     })
                 yol = rs.root / "iskelet.json"
-                yol.write_text(json.dumps({"bolumler": bolumler}, ensure_ascii=False, indent=2), encoding="utf-8")
+                yol.write_text(
+                    json.dumps({"bolumler": bolumler, "baslik": konu}, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
                 meta["cikti"] = str(yol)
                 meta["bolum"] = len(bolumler)
 
             elif tur in ("yaz_bolum", "yaz", "proje_yaz"):
+                if llm_fn is None:
+                    return False, {
+                        "hata": "BLOKE: LLM yok — üretim yolunda şablon metin yazılmaz (K6)",
+                        "kod": "LLM_YOK",
+                    }
                 iskelet_yol = rs.root / "iskelet.json"
                 if iskelet_yol.exists():
                     bolumler = json.loads(iskelet_yol.read_text(encoding="utf-8")).get("bolumler") or []
@@ -117,83 +169,156 @@ def dugum_calistir_fabrikasi(
                     bolumler = [{"id": "b1", "baslik": konu, "hedef_kelime": 400}]
                 yazilan = []
                 for b in bolumler:
-                    md = _sahte_bolum_yaz(konu, b["baslik"], int(b.get("hedef_kelime") or 400))
-                    if llm_fn:
-                        try:
-                            ham = llm_fn(
-                                "Türkçe teknik bölüm yaz (markdown). Yalnızca içerik.",
-                                f"Başlık: {b['baslik']}\nHedef kelime: {b.get('hedef_kelime')}\nKonu: {konu}",
-                            )
-                            if isinstance(ham, str) and len(ham) > 50:
-                                md = ham
-                            elif isinstance(ham, dict) and ham.get("metin"):
-                                md = str(ham["metin"])
-                        except Exception:
-                            pass
+                    sys_p = (
+                        "Türkçe teknik bölüm yaz. Yalnızca Markdown içerik döndür. "
+                        "TODO, Lorem, yer tutucu, 'bu metin drafts altına' gibi meta cümle YASAK. "
+                        "Somut teknik bilgi ver."
+                    )
+                    user_p = (
+                        f"Başlık: {b['baslik']}\nHedef kelime: {b.get('hedef_kelime')}\n"
+                        f"Konu: {konu}\n"
+                    )
+                    try:
+                        ham = llm_fn(sys_p, user_p)
+                    except Exception as e:
+                        return False, {"hata": f"yazım LLM hatası: {e}", "kod": "LLM_HATA"}
+                    if isinstance(ham, dict):
+                        md = str(ham.get("metin") or ham.get("content") or "")
+                    else:
+                        md = str(ham or "")
+                    md = md.strip()
+                    if len(md.split()) < 40:
+                        return False, {
+                            "hata": f"bölüm çok kısa veya boş: {b['id']}",
+                            "kod": "YAZIM_KISA",
+                        }
+                    # K6: bilinen şablon imzası
+                    if "RunStore drafts altına yazılır" in md or "deterministik taslak" in md.lower():
+                        return False, {
+                            "hata": "şablon/placeholder metin tespit edildi — üretim reddedildi",
+                            "kod": "SAHTE_METIN",
+                        }
+                    if not md.startswith("#"):
+                        md = f"## {b['baslik']}\n\n{md}\n"
                     p = rs.draft_yaz(b["id"], md)
                     yazilan.append(str(p))
                 meta["drafts"] = yazilan
                 meta["adet"] = len(yazilan)
+                if fake_isaret:
+                    meta["kaynak"] = "fake_llm"
 
             elif tur in ("elestir", "elestir_bolum", "denetle"):
-                # Basit kapı: yer tutucu / boş draft kontrolü
-                bulgular = []
-                for f in rs.draftlari_listele():
+                from .denetim import bolum_denetle, yazi_kapisi
+
+                drafts = sorted(rs.draftlari_listele(), key=_dogal_sira_anahtar)
+                tum_bulgular = []
+                for f in drafts:
                     txt = f.read_text(encoding="utf-8", errors="replace")
-                    if not txt.strip() or "TODO" in txt or "Lorem" in txt:
-                        bulgular.append({"dosya": f.name, "tur": "yer_tutucu", "ciddiyet": "kritik"})
-                    if len(txt.split()) < 30:
-                        bulgular.append({"dosya": f.name, "tur": "cok_kisa", "ciddiyet": "major"})
-                rs.cikti_yaz("denetim.json", json.dumps(bulgular, ensure_ascii=False, indent=2))
-                kritik = sum(1 for b in bulgular if b.get("ciddiyet") == "kritik")
-                meta["bulgu"] = len(bulgular)
-                meta["kritik"] = kritik
-                if kritik > 0:
+                    tum_bulgular.extend(bolum_denetle(txt, dosya=f.name, rs=rs))
+                kapı = yazi_kapisi(tum_bulgular, drafts=drafts, rs=rs, sayfa_hedef=sayfa)
+                rs.cikti_yaz(
+                    "denetim.json",
+                    json.dumps({"bulgular": tum_bulgular, "kapi": kapı}, ensure_ascii=False, indent=2),
+                )
+                meta["bulgu"] = len(tum_bulgular)
+                meta["kritik"] = kapı.get("kritik", 0)
+                meta["kapi"] = kapı.get("acik")
+                if not kapı.get("acik"):
                     return False, meta
 
             elif tur in ("belge_olustur", "pdf", "pdf_uret"):
+                # Yazı kapısı tekrar
+                den = rs.root / "out" / "denetim.json"
+                if den.exists():
+                    try:
+                        k = json.loads(den.read_text(encoding="utf-8")).get("kapi") or {}
+                        if k.get("acik") is False:
+                            return False, {"hata": "yazı kapısı kapalı", "kapi": k}
+                    except Exception:
+                        pass
+                if fake_isaret:
+                    return False, {
+                        "hata": "fake_llm çıktısı teslim edilemez (K6) — PDF üretilmez",
+                        "kod": "FAKE_LLM_TESLIM_YASAK",
+                    }
                 from .md_pdf import belge_olustur
-                from .docspec import dogal_dilden_docspec
                 drafts = rs.root / "drafts"
-                # birleştir
                 parcalar = []
-                for f in sorted(drafts.glob("*.md")):
-                    parcalar.append(f.read_text(encoding="utf-8", errors="replace"))
+                iskelet = rs.root / "iskelet.json"
+                sira = None
+                if iskelet.exists():
+                    try:
+                        sira = [b["id"] for b in json.loads(iskelet.read_text(encoding="utf-8")).get("bolumler") or []]
+                    except Exception:
+                        sira = None
+                if sira:
+                    for bid in sira:
+                        f = drafts / f"{bid}.md"
+                        if f.exists():
+                            parcalar.append(f.read_text(encoding="utf-8", errors="replace"))
+                else:
+                    for f in sorted(drafts.glob("*.md"), key=_dogal_sira_anahtar):
+                        parcalar.append(f.read_text(encoding="utf-8", errors="replace"))
                 if not parcalar:
                     return False, {"hata": "draft yok, PDF üretilmez"}
                 manuscript = "\n\n".join(parcalar)
                 ms = rs.root / "manuscript.md"
                 ms.write_text(manuscript, encoding="utf-8")
-                dspec = dogal_dilden_docspec(konu, brief.get("bicim_istegi"))
+                dspec = dogal_dilden_docspec(istek or konu, brief.get("bicim_istegi"))
                 out = rs.root / "out" / "kitap.pdf"
-                sonuc = belge_olustur(ms, out, docspec=dspec, baslik=konu[:60])
+                sonuc = belge_olustur(
+                    ms, out, docspec=dspec, baslik=konu[:80], yazar="Super Agent"
+                )
                 meta.update(sonuc)
-                if not sonuc.get("basarili") and not out.exists():
-                    # txt fallback kabul (test ortamında reportlab olmayabilir)
-                    if sonuc.get("dosya"):
-                        meta["uyari"] = "PDF motoru yok, metin çıktı"
-                        return True, meta
-                    return False, meta
-                # basit PDF/metin kapısı
-                meta["yazi_kapisi"] = "gec"
-                rs.cikti_yaz("manifest.json", json.dumps({
-                    "dosya": str(out if out.exists() else sonuc.get("dosya")),
-                    "brief": brief.get("gorev_turu"),
+                # reportlab yok / txt fallback → BLOKE (K6)
+                if not sonuc.get("basarili"):
+                    return False, {
+                        "hata": sonuc.get("hata") or "PDF üretilemedi",
+                        "kod": "PDF_YOK",
+                        **sonuc,
+                    }
+                # sayfa hedefi (pypdf ile mümkünse)
+                sayfa_bulgu = None
+                try:
+                    from pypdf import PdfReader
+                    n = len(PdfReader(str(out)).pages)
+                    meta["sayfa_sayisi"] = n
+                    tol = max(1, int(sayfa * 0.15))
+                    if abs(n - sayfa) > tol and sayfa >= 5:
+                        sayfa_bulgu = {
+                            "tur": "kapsam_sayfa",
+                            "ciddiyet": "major",
+                            "hedef": sayfa,
+                            "uretilen": n,
+                            "mesaj": f"sayfa {n} hedef {sayfa} ±%15 dışında",
+                        }
+                        meta["sayfa_bulgu"] = sayfa_bulgu
+                except Exception as e:
+                    meta["sayfa_okuma"] = f"UYGULANMADI: {e}"
+                manifest = {
+                    "dosya": str(out),
+                    "brief_tur": brief.get("gorev_turu"),
+                    "baslik": konu,
                     "sayfa_hedef": sayfa,
-                    "test": "temel",
-                }, ensure_ascii=False, indent=2))
+                    "sayfa_uretilen": meta.get("sayfa_sayisi"),
+                    "kaynak": "fake_llm" if fake_isaret else "llm",
+                    "test": "pypdf_sayfa" if meta.get("sayfa_sayisi") else "yok",
+                    "UYGULANMADI": [],
+                }
+                if sayfa_bulgu:
+                    manifest["UYGULANMADI"].append(sayfa_bulgu["mesaj"])
+                rs.cikti_yaz("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                # major sayfa sapması kapıyı kapatmaz (yapılandırılabilir); raporlanır
+                meta["yazi_kapisi"] = "gec"
 
             elif tur in ("plan", "test_ve_debug", "test"):
                 meta["atlandi"] = True
-                meta["bilgi"] = f"kod_projesi düğümü: {tur} (eski faz zincirine devredilebilir)"
-
             else:
                 return False, {"hata": f"bilinmeyen düğüm türü: {tur}", "id": did}
 
             meta["sure_sn"] = round(time.time() - t0, 2)
-            rs.log("dugum_ok", {"id": did, "tur": tur, **{k: meta[k] for k in list(meta)[:6]}})
+            rs.log("dugum_ok", {"id": did, "tur": tur})
             return True, meta
-
         except Exception as e:
             rs.log("dugum_hata", {"id": did, "tur": tur, "hata": str(e)})
             return False, {"hata": str(e), "tur": tur}
@@ -206,68 +331,97 @@ def kitabi_calistir(
     llm_fn: Callable | None = None,
     run_id: str | None = None,
     resume: bool = False,
+    brief: dict | None = None,
 ) -> dict:
-    """Kitap/rapor/veri/otomasyon için canlı uçtan uca akış."""
-    brief = brief_cikar(istek, llm_fn=llm_fn)
+    """Kitap/rapor hattı. resume=True: brief.json ezilmez, brief_cikar çağrılmaz."""
     rs = RunStore(run_id) if run_id else RunStore()
-    if resume and run_id:
-        existing = rs.graph_oku()
-        if existing:
-            graph = existing
-        else:
-            graph = sablon_sec(brief.get("gorev_turu") or "kitap", konu=brief.get("ozet", ""), sayfa=(brief.get("bicim_istegi") or {}).get("sayfa_sayisi") or 10)
+
+    if resume:
+        brief = rs.brief_oku()
+        if not brief:
+            return {"basarili": False, "hata": "resume: brief.json yok", "run_id": rs.run_id}
+        graph = rs.graph_oku()
+        if not graph:
+            return {"basarili": False, "hata": "resume: graph.json yok", "run_id": rs.run_id}
+        # done olanlar kalsın; diğerleri bekliyor
+        for d in graph.get("dugumler") or []:
+            if d.get("durum") != "done":
+                d["durum"] = "bekliyor"
+                d["deneme"] = 0
     else:
+        if brief is None:
+            brief = brief_cikar(istek, llm_fn=llm_fn)
         graph = sablon_sec(
             brief.get("gorev_turu") or "kitap",
-            konu=brief.get("ozet", ""),
+            konu=brief.get("ozet") or istek[:80],
             sayfa=(brief.get("bicim_istegi") or {}).get("sayfa_sayisi") or 10,
             url=(brief.get("kaynaklar") or [""])[0] if brief.get("kaynaklar") else "",
         )
-        # done sıfırla
         for d in graph.get("dugumler") or []:
             d["durum"] = "bekliyor"
             d["deneme"] = 0
+        rs.brief_yaz(brief)
+        rs.graph_yaz(graph)
+
+    # K6: üretimde LLM zorunlu (fake_llm test istisnası işaretli)
+    if llm_fn is None:
+        try:
+            llm_fn = _llm_fn_uret("yazar_uzun")
+            rs.log("model_secim", getattr(llm_fn, "secim", {}))
+        except LLMYok as e:
+            rs.log("bloke", {"neden": str(e)})
+            return {
+                "basarili": False,
+                "bloke": True,
+                "hata": f"BLOKE: LLM yok — {e}. Şablon metin ile kitap üretilmez.",
+                "run_id": rs.run_id,
+                "root": str(rs.root),
+                "brief": brief,
+            }
 
     hatalar = graph_dogrula(graph)
     if hatalar:
         return {"basarili": False, "hata": "graph geçersiz: " + "; ".join(hatalar), "run_id": rs.run_id}
 
-    rs.brief_yaz(brief)
-    rs.graph_yaz(graph)
-
-    # model seçimi log
-    try:
-        sec = yonlendir("yazar_uzun", vram_gb=4.0)
-        rs.log("model_secim", sec)
-    except Exception:
-        pass
-
-    isleyici = dugum_calistir_fabrikasi(rs, brief, llm_fn=llm_fn)
+    isleyici = dugum_calistir_fabrikasi(rs, brief, llm_fn=llm_fn, istek=istek)
     graph_yurut(graph, isleyici, max_paralel=1, max_deneme=2)
     rs.graph_yaz(graph)
 
     ozet = rs.ozet()
-    out_pdf = list((rs.root / "out").glob("*"))
-    basarili = ozet.get("done", 0) > 0 and ozet.get("bloke", 0) == 0
-    # PDF veya manuscript varsa kısmen başarılı
-    if (rs.root / "manuscript.md").exists() or out_pdf:
-        basarili = ozet.get("bloke", 0) == 0
+    out_pdf = list((rs.root / "out").glob("*.pdf"))
+    bloke = ozet.get("bloke", 0) > 0
+    fake = bool(getattr(llm_fn, "fake", False))
+    basarili = (not bloke) and (bool(out_pdf) or (rs.root / "manuscript.md").exists()) and not fake
+    if fake:
+        basarili = False  # teslim edilemez
+
+    mesaj_kapi = ""
+    den = rs.root / "out" / "denetim.json"
+    if den.exists():
+        try:
+            mesaj_kapi = json.loads(den.read_text(encoding="utf-8")).get("kapi")
+        except Exception:
+            pass
 
     return {
         "basarili": basarili,
+        "bloke": bloke or (llm_fn is None),
         "run_id": rs.run_id,
         "root": str(rs.root),
         "brief": brief,
         "ozet": ozet,
         "ciktilar": [str(p) for p in out_pdf],
         "manuscript": str(rs.root / "manuscript.md") if (rs.root / "manuscript.md").exists() else None,
+        "kapi": mesaj_kapi,
+        "kaynak": "fake_llm" if fake else "llm",
+        "baslik": _baslik_uret(brief, istek),
     }
 
 
-def orkestre_et(istek: str, llm_fn: Callable | None = None) -> dict:
-    """brief'e göre kitap hattı veya 'eski_faz' işareti döner."""
-    brief = brief_cikar(istek, llm_fn=llm_fn)
+def orkestre_et(istek: str, llm_fn: Callable | None = None, brief: dict | None = None) -> dict:
+    if brief is None:
+        brief = brief_cikar(istek, llm_fn=llm_fn)
     tur = brief.get("gorev_turu")
     if tur in ("kitap", "rapor", "veri_cikarimi", "otomasyon"):
-        return kitabi_calistir(istek, llm_fn=llm_fn)
+        return kitabi_calistir(istek, llm_fn=llm_fn, brief=brief)
     return {"basarili": True, "eski_faz": True, "brief": brief, "mesaj": "kod_projesi/sistem → mevcut faz zinciri"}

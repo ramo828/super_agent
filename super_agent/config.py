@@ -2,7 +2,7 @@ from pathlib import Path
 import os
 
 # Merkezi sürüm — her düzenleme turunda artırılır. main.py banner ve README bunu kullanır.
-VERSION = "2.13.0"
+VERSION = "2.14.0"
 
 # Tüm dosya/klasör işlemlerinin kökü (kullanıcı açıkça farklı bir yol vermedikçe)
 PROJECT_ROOT = Path.cwd().resolve()
@@ -78,7 +78,7 @@ OGRENME_MODELI = os.getenv("SUPER_AGENT_LEARN_MODEL", EXECUTOR_MODEL)
 
 WEB_TIMEOUT = 25
 WEB_MAKS_BAYT = 8_000_000
-WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) SuperAgent/2.13"
+WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) SuperAgent/2.14"
 DOKUMAN_MAKS_SAYFA = 60
 DOKUMAN_MAKS_SURE = 300
 EKLENTI_KLASORU = Path("eklentiler")

@@ -1,16 +1,16 @@
-# Super Agent 2.13.0
+# Super Agent 2.14.0
 
 ```bash
 python -m super_agent
 python -m super_agent --resume <run_id>
 python3 tests/run_tests.py
-python3 tests_regression.py
 ```
 
-## 2.13 odak
-- **Orkestratör bağlı**: kitap/rapor istekleri brief → graph → RunStore → düğüm yürütme → manuscript/PDF
-- **Yönlendirici**: 4 GB varsayılanında rol çalışır (VRAM ceza, eleme değil)
-- **Yazı kapısı**: kritik yer tutucu varsa PDF üretilmez
-- **test_baglanti**: ölü kod / TOOL_MAP doğrulaması
+## 2.14 kritik
+- **K6:** LLM yoksa kitap BLOKE; şablon metin başarı sayılmaz.
+- **FakeLLM** yalnızca tests/; `kaynak: fake_llm` teslim edilemez.
+- **Resume** brief.json’u ezmez; `/devam` gerçekten çalıştırır.
+- **Denetim** tekrar/yer tutucu/şablon imzası → yazı kapısı.
+- Yönlendirici modeli gerçek LLM sarmalayıcısına bağlanır (Ollama ayaktaysa).
 
 Sürüm: `config.VERSION`

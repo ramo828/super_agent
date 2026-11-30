@@ -223,22 +223,31 @@ def super_agent(kullanici_istegi: str) -> str:
     print(f"{C.DIM}    plan={cfg.PLANNER_MODEL} exec={cfg.EXECUTOR_MODEL} "
           f"vram={model_secici.VRAM_LIMIT_GB}G eskalasyon={'acik' if model_secici.ESKALASYON_IZIN else 'kapali'}{C.R}")
 
-    # --- 2.13: brief → orkestratör (kitap/rapor/veri/otomasyon) ---
+    # --- 2.14: brief bir kez → orkestratör ---
     try:
         from .orkestrator import orkestre_et
         from .brief import brief_cikar
         br = brief_cikar(kullanici_istegi)
         if br.get("gorev_turu") in ("kitap", "rapor", "veri_cikarimi", "otomasyon"):
             print(f"{C.DIM}    brief={br.get('gorev_turu')} teslim={br.get('teslim')} arastirma={br.get('arastirma')}{C.R}")
-            sonuc = orkestre_et(kullanici_istegi)
+            sonuc = orkestre_et(kullanici_istegi, brief=br)
             if not sonuc.get("eski_faz"):
-                msg = (
-                    f"Run {sonuc.get('run_id')}: basarili={sonuc.get('basarili')}\n"
-                    f"kök={sonuc.get('root')}\n"
-                    f"özet={sonuc.get('ozet')}\n"
-                    f"çıktılar={sonuc.get('ciktilar')}\n"
-                    f"manuscript={sonuc.get('manuscript')}"
-                )
+                if sonuc.get("bloke") or not sonuc.get("basarili"):
+                    msg = (
+                        f"BLOKE/BAŞARISIZ run={sonuc.get('run_id')}\n"
+                        f"neden={sonuc.get('hata') or sonuc.get('kapi')}\n"
+                        f"kök={sonuc.get('root')}\n"
+                        f"kaynak={sonuc.get('kaynak')}"
+                    )
+                else:
+                    msg = (
+                        f"Run {sonuc.get('run_id')}: basarili={sonuc.get('basarili')}\n"
+                        f"başlık={sonuc.get('baslik')}\n"
+                        f"kök={sonuc.get('root')}\n"
+                        f"kapı={sonuc.get('kapi')}\n"
+                        f"çıktılar={sonuc.get('ciktilar')}\n"
+                        f"manuscript={sonuc.get('manuscript')}"
+                    )
                 session_mgr.add_turn("assistant", msg, {"basarili": bool(sonuc.get("basarili")), "run_id": sonuc.get("run_id")})
                 session_mgr.save()
                 return msg
@@ -419,27 +428,11 @@ Dinamik zincir: arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_
                     from .run_store import aktif_runlari_listele
                     print(aktif_runlari_listele() or "run yok")
                 else:
+                    from .orkestrator import kitabi_calistir
                     from .run_store import RunStore
-                    from .graph import graph_yurut, hazir_dugumler
-                    rs = RunStore(rid)
-                    g = rs.graph_oku()
-                    if not g:
-                        print(f"graph yok: {rid}")
-                    else:
-                        print(rs.ozet())
-                        # done olanları atla — durum zaten graph'ta
-                        def _noop(d):
-                            if d.get("durum") == "done":
-                                return True, {}
-                            return True, {"atlandi": True, "bilgi": "resume noop isleyici"}
-                        # yalnızca bekleyenleri işaretle
-                        for d in g.get("dugumler") or []:
-                            if d.get("durum") == "done":
-                                continue
-                            if d.get("durum") not in ("bloke",):
-                                d["durum"] = "bekliyor"
-                        rs.graph_yaz(g)
-                        print("Resume: kalan düğümler bekliyor olarak işaretlendi.", rs.ozet())
+                    print(f"[*] /devam {rid}", RunStore(rid).ozet())
+                    sonuc = kitabi_calistir("", run_id=rid, resume=True)
+                    print(sonuc)
                 continue
             if komut.split()[0] in ("/hafiza", "/durum", "/benchmark", "/zeka", "/ogren", "/oku", "/tara", "/model", "/proje", "/temizle"):
                 komut_isle(raw)

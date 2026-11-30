@@ -1,15 +1,20 @@
 import importlib, sys, traceback
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-fails = 0
-total = 0
+fails = total = 0
 for modname in ("tests.test_2_12", "tests.test_baglanti", "tests.test_entegrasyon"):
-    mod = importlib.import_module(modname)
-    tests = [(n, getattr(mod, n)) for n in sorted(dir(mod)) if n.startswith("test_")]
-    for name, fn in tests:
+    try:
+        mod = importlib.import_module(modname)
+    except Exception as e:
+        print(f"IMPORT FAIL {modname}: {e}")
+        fails += 1
+        continue
+    for name in sorted(dir(mod)):
+        if not name.startswith("test_"):
+            continue
         total += 1
         try:
-            fn()
+            getattr(mod, name)()
             print(f"OK   {modname}.{name}")
         except Exception as e:
             fails += 1

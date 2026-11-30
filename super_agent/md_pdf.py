@@ -100,10 +100,7 @@ def belge_olustur(
         from reportlab.pdfbase import pdfmetrics
         from reportlab.pdfbase.ttfonts import TTFont
     except ImportError as e:
-        # fallback: düz metin
-        txt = cikti_yolu.with_suffix(".txt")
-        txt.write_text(md, encoding="utf-8")
-        return {"basarili": False, "hata": f"reportlab yok: {e}", "dosya": str(txt), "blok": len(bloklar)}
+        return {"basarili": False, "hata": f"reportlab yok: {e}", "blok": len(bloklar), "UYGULANMADI": "reportlab"}
 
     page_map = {"A4": A4, "A5": A5, "A3": A3, "Letter": letter}
     pagesize = page_map.get(spec.get("sayfa_boyutu", "A4"), A4)
