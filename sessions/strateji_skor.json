@@ -1,0 +1,16 @@
+{
+  "strateji": {
+    "klasor_ok": {
+      "skor": 5.0,
+      "n": 5,
+      "son_neden": "/home/ramo828/Downloads/super_agent_v2/basit_api_saat/.venv"
+    },
+    "py_compile_ok": {
+      "skor": 8.0,
+      "n": 4,
+      "son_neden": "/home/ramo828/Downloads/super_agent_v2/basit_api_saat/main.py"
+    }
+  },
+  "toplam_odul": 13,
+  "toplam_ceza": 0
+}

@@ -1,0 +1,393 @@
+"""Dinamik istek anlama: kullanıcı mesajından bir 'görev tanımı' (spec) çıkarır.
+
+Eski sürümde proje adı, dil/çatı ve faz kararları SABİT regex/şablonlarla veriliyordu
+(ör. "adinda" kelimesinden proje adı olarak "nda" çıkıyordu; C++/Qt için sabit 5 adımlık plan).
+Burada karar önce LLM'e (JSON modu, düşük sıcaklık) bırakılır; çıktı DOĞRULANIR (uydurma faz/ad elenir),
+LLM yoksa/yanlışsa sezgisel yedek kullanılır. Aktif proje diskte tutulur: "butonun rengini değiştir"
+gibi sonraki mesajlar doğru klasöre gider.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from pathlib import Path
+
+from . import config
+from .llm import json_cikar, ollama_chat
+from .workflow import FAZLAR, dinamik_adim_zinciri_cikar, internet_modu
+
+_TR = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+
+_AD_STOP = {
+    "yaz", "olustur", "oluştur", "olusun", "olsun", "yap", "kod", "kodu", "uygulama", "uygulamasi", "proje", "projesi",
+    "bir", "yeni", "basit", "kucuk", "küçük", "the", "a", "an", "app", "olan", "icin", "için", "ile", "ve", "veya", "gibi",
+    "klasor", "klasör", "klasoru", "klasörü", "dizin", "folder", "dosya", "adinda", "adında", "adli", "adlı", "isimli",
+    "named", "called", "ac", "aç", "ekle", "sil", "kullan", "icinde", "içinde", "onun", "bunun", "buna", "bu", "su", "şu",
+    "arayuz", "arayüz", "qt", "qml", "python", "rust", "cpp", "c", "go", "node", "merhaba", "selam", "lutfen", "lütfen",
+    "benim", "senin", "bana", "sen", "ben", "mesela", "ornek", "örnek", "yazilim", "yazılım", "program", "oyun",
+    # Faz adlari asla klasor adi olamaz
+    "proje_yaz", "duzenle", "arastirma", "test_ve_debug", "dokumantasyon_pdf", "test", "debug", "pdf",
+}
+
+_ISIM = r"[A-Za-z][A-Za-z0-9_-]{1,39}"
+
+_AD_KALIPLARI = [
+    # "hello_world adinda/adlı/isimli klasör" -> ad ÖNCE gelir
+    rf"\b({_ISIM})\s+(?:ad[ıi]nda|adl[ıi]|isimli|isminde|ismindeki|named|called)\b",
+    # "adı: foo", "adi = foo", "name: foo"
+    rf"\b(?:ad[ıi]|ismi|isim|name)\s*[:=]\s*['\"]?({_ISIM})['\"]?",
+    # "adlı foo", "named foo"
+    rf"\b(?:adl[ıi]|isimli|named|called)\s+['\"]?({_ISIM})['\"]?",
+    # tırnak içi: "foo"
+    rf"['\"`]({_ISIM})['\"`]",
+    # "foo klasörü / foo dizini"
+    rf"\b({_ISIM})\s+(?:klas[öo]r\w*|dizin\w*|folder)\b",
+    # "klasör foo", "proje foo"
+    rf"\b(?:klas[öo]r\w*|folder|proje)\s+({_ISIM})\b",
+]
+
+
+def _slug(ad: str) -> str:
+    ad = ad.translate(_TR)
+    ad = re.sub(r"[^A-Za-z0-9_-]+", "_", ad).strip("_-")
+    return ad.replace("-", "_")[:40]
+
+
+def proje_adi_cikar(istek: str) -> str | None:
+    """Kullanıcının AÇIKÇA verdiği proje/klasör adını çıkarır; yoksa None (uydurma yok)."""
+    t = re.sub(r"\s+", " ", (istek or "").strip())
+    for pat in _AD_KALIPLARI:
+        for m in re.finditer(pat, t, re.I):
+            ad = m.group(1)
+            if ad.lower().translate(_TR) in {s.translate(_TR) for s in _AD_STOP}:
+                continue
+            s = _slug(ad)
+            if len(s) >= 2:
+                return s
+    # "hesap makinesi uygulaması" -> hesap_makinesi (1-2 kelime)
+    m = re.search(r"\b((?:[A-Za-zçğıöşüÇĞİÖŞÜ][\wçğıöşü]{1,20}\s+)?[A-Za-zçğıöşüÇĞİÖŞÜ][\wçğıöşü]{2,20})\s+"
+                  r"(?:uygulamas[ıi]|projesi|otomasyonu|sistemi|aray[uü]z[uü])\b", t, re.I)
+    if m:
+        stop = {x.translate(_TR) for x in _AD_STOP}
+        parcalar = [w for w in re.split(r"\s+", m.group(1)) if w.lower().translate(_TR) not in stop]
+        if parcalar:
+            s = _slug("_".join(parcalar).lower())
+            if len(s) >= 3:
+                return s
+    # snake_case / kebab-case belirteç (todo_app, my-app)
+    for m in re.finditer(rf"\b({_ISIM}(?:[_-][A-Za-z0-9]+)+)\b", t):
+        s = _slug(m.group(1))
+        if s.lower() not in _AD_STOP and len(s) >= 3:
+            return s
+    return None
+
+
+
+# Faz / jenerik adlar — klasör adı olarak reddedilir
+_FAZ_ADLARI = {
+    "proje_yaz", "duzenle", "arastirma", "test_ve_debug", "dokumantasyon_pdf",
+    "proje", "project", "app", "src", "tmp", "test", "new", "yeni",
+}
+
+
+def konu_slug_uret(istek: str) -> str:
+    """Acik ad yoksa istekten anlamli kisa slug uret (pixel_art, todo, chat_bot...).
+
+    Faz adlarini (proje_yaz vb.) ASLA kullanma. Cakismada _2, _3 eklemek cagiranin isi.
+    """
+    acik = proje_adi_cikar(istek)
+    if acik and acik.lower() not in _FAZ_ADLARI:
+        return acik
+
+    t = re.sub(r"\s+", " ", (istek or "").strip())
+    # boyut + konu: 64x64 pixel art -> pixel_art_64
+    m = re.search(
+        r"(\d{1,4})\s*[x×]\s*(\d{1,4})\s*(?:px|pixel)?\s*([A-Za-zçğıöşüÇĞİÖŞÜ][\wçğıöşü-]{2,20})?",
+        t, re.I,
+    )
+    if m:
+        w, h, konu = m.group(1), m.group(2), (m.group(3) or "").strip()
+        if re.search(r"pixel\s*art|piksel\s*art|piksel", t, re.I):
+            return f"pixel_art_{w}"
+        if konu and konu.lower().translate(_TR) not in {s.translate(_TR) for s in _AD_STOP}:
+            return _slug(f"{konu}_{w}")
+
+    # bilinen konu kalıpları
+    kaliplar = [
+        (r"pixel\s*art|piksel\s*art|piksel\s*karakter", "pixel_art"),
+        (r"\btodo\b|yapilacaklar|yapılacaklar", "todo_app"),
+        (r"\bchat\s*bot\b|sohbet\s*bot", "chat_bot"),
+        (r"hesap\s*makine", "hesap_makinesi"),
+        (r"\bblog\b", "blog"),
+        (r"\bapi\b.*\b(rest|flask|fastapi)\b|\b(rest|flask|fastapi)\b.*\bapi\b", "api_server"),
+        (r"oyun\s*(motor|clone|kopya)?|game\s*(engine|clone)?", "oyun"),
+        (r"\bweb\s*site\b|\bwebsite\b|\blanding\b", "website"),
+        (r"\bscraper\b|web\s*kaz[iı]", "scraper"),
+        (r"\bdashboard\b|panel", "dashboard"),
+        (r"\bcli\b|komut\s*sat[iı]r", "cli_tool"),
+        (r"karakter\s*(olustur|çiz|ciz|generate)", "karakter"),
+    ]
+    for pat, slug in kaliplar:
+        if re.search(pat, t, re.I):
+            return slug
+
+    # Anlamli isim sozcukleri (stopword haric, en fazla 3)
+    stop = {x.translate(_TR) for x in _AD_STOP} | _FAZ_ADLARI
+    kelimeler = re.findall(r"[A-Za-zçğıöşüÇĞİÖŞÜ][A-Za-zçğıöşüÇĞİÖŞÜ0-9]{2,20}", t)
+    sec = []
+    for k in kelimeler:
+        kl = k.lower().translate(_TR)
+        if kl in stop or kl.isdigit():
+            continue
+        if kl not in sec:
+            sec.append(kl)
+        if len(sec) >= 3:
+            break
+    if sec:
+        s = _slug("_".join(sec[:2]))
+        if s and s.lower() not in _FAZ_ADLARI and len(s) >= 3:
+            return s
+    return "app"
+
+
+def guvenli_proje_adi(istek: str, onerilen: str | None = None) -> str:
+    """Plan/executor icin nihai klasor adi. Faz adi ve bos asla donmez."""
+    adaylar = [onerilen, proje_adi_cikar(istek), None]
+    for a in adaylar:
+        if not a:
+            continue
+        s = _slug(str(a))
+        if s and s.lower() not in _FAZ_ADLARI and len(s) >= 2:
+            return s
+    return konu_slug_uret(istek)
+
+
+_YIGIN_SOZLUGU: list[tuple[str, str]] = [
+    (r"(?<![\w])c\+\+|\bcpp\b|\bc\+\+17\b", "c++"), (r"\bqt\s*[56]?\b|\bqt[56]\b", "qt"), (r"\bqml\b|\bqt\s*quick\b", "qml"),
+    (r"\brust\b|\bcargo\b", "rust"), (r"\bpython\b|\bpy\b|\bdjango\b|\bflask\b|\bfastapi\b", "python"),
+    (r"\bgolang\b|\bgo\s+(?:dili|ile|lang)\b", "go"), (r"\bnode(?:\.?js)?\b|\bjavascript\b|\btypescript\b|\breact\b|\bvue\b", "node"),
+    (r"\bflutter\b|\bdart\b", "flutter"), (r"\barduino\b|\besp32\b|\bplatformio\b", "arduino"),
+    (r"\bjava\b|\bkotlin\b|\bandroid\b", "jvm"), (r"\bc#|\.net\b|\bdotnet\b", "dotnet"),
+    (r"\bphp\b|\blaravel\b", "php"), (r"\bruby\b|\brails\b", "ruby"), (r"\bsqlite\b|\bsql\b", "sql"),
+    (r"\bbash\b|\bshell\b|\bsh\s+betik", "shell"), (r"(?<![\w+#])c\s+dili\b|\bansi\s+c\b", "c"),
+    (r"\bhtml\b|\bcss\b", "web"),
+]
+
+
+def _pixel_art_istegi(istek: str) -> bool:
+    t = (istek or "").lower()
+    return bool(re.search(
+        r"pixel\s*art|pixelart|piksel\s*art|pikselart|"
+        r"\d{2,4}\s*[x×]\s*\d{2,4}|"
+        r"\b(png|sprite)\b.*\b(ciz|çiz|olustur|oluştur|yap|draw|generate)\b|"
+        r"\b(ciz|çiz|olustur|oluştur|yap|draw)\b.*\b(png|sprite|pixel|piksel|kedi|ayı|ayi|kalp|heart)\b",
+        t, re.I,
+    ))
+
+
+def yigin_tespit(istek: str) -> list[str]:
+    """Istekten yigin cikar. Pixel art/goruntu uretimi -> daima python (Qt/C++ degil)."""
+    t = (istek or "").lower()
+    # Kullanici acikca baska dil demediyse pixel art = python + pillow
+    if _pixel_art_istegi(istek):
+        if re.search(r"\b(c\+\+|cpp|qt|qml|rust|cargo|java)\b", t):
+            pass  # kullanici bilerek istedi
+        else:
+            return ["python"]
+    out = []
+    for pat, ad in _YIGIN_SOZLUGU:
+        if re.search(pat, t) and ad not in out:
+            out.append(ad)
+    return out
+
+
+def basit_mesaj_mi(istek: str) -> bool:
+    """Selam/teşekkür gibi iş içermeyen kısa mesaj."""
+    t = (istek or "").strip().lower()
+    if len(t) > 50:
+        return False
+    gorev = ("oluştur", "olustur", "yap", "yaz", "ara", "araştır", "arastir", "pdf", "kitap", "proje", "kod", "dosya", "kur",
+             "öğren", "ogren", "test", "backend", "arayüz", "arayuz", "qml", "qt", "uygulama", "form", "klasör", "klasor",
+             "oyun", "arac", "düzelt", "duzelt", "derle", "çalıştır", "calistir")
+    if any(g in t for g in gorev):
+        return False
+    basit = ("merhaba", "selam", "hey", "hi", "hello", "nasılsın", "nasilsin", "teşekkür", "tesekkur", "sağol", "sagol")
+    return len(re.findall(r"\w+", t)) <= 4 and any(b in t for b in basit)
+
+
+# ---------------------------------------------------------------- aktif proje
+def aktif_proje_oku() -> dict:
+    try:
+        d = json.loads(Path(config.AKTIF_PROJE_DOSYASI).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def aktif_proje_yaz(ad: str | None, yol: str | None = None, yigin: list[str] | None = None, istek: str = "") -> None:
+    if not ad:
+        return
+    try:
+        Path(config.AKTIF_PROJE_DOSYASI).parent.mkdir(parents=True, exist_ok=True)
+        Path(config.AKTIF_PROJE_DOSYASI).write_text(json.dumps({
+            "ad": ad, "yol": yol or str((config.PROJECT_ROOT / ad)), "yigin": yigin or [],
+            "istek": istek[:300], "zaman": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+_GIZLI = {".git", "node_modules", "target", "__pycache__", ".venv", "venv", "build", "dist", ".cache"}
+
+
+def dizin_ozeti(kok: Path | str | None, maks: int = 40) -> str:
+    """Kök altındaki GERÇEK dosyaların kısa listesi (planlayıcıya 'var olanı uydurma' bilgisi)."""
+    if not kok:
+        return ""
+    kok = Path(kok)
+    if not kok.is_dir():
+        return ""
+    satirlar = []
+    for p in sorted(kok.rglob("*")):
+        if any(part in _GIZLI for part in p.relative_to(kok).parts):
+            continue
+        if p.is_file():
+            try:
+                satirlar.append(f"- {p.relative_to(kok)} ({p.stat().st_size} B)")
+            except OSError:
+                continue
+        if len(satirlar) >= maks:
+            satirlar.append("- …")
+            break
+    return "\n".join(satirlar)
+
+
+# ---------------------------------------------------------------- spec
+_CACHE: dict[str, dict] = {}
+
+_SISTEM = (
+    "Sen bir yazılım asistanının İSTEK ÇÖZÜMLEYİCİSİSİN. Kullanıcı mesajını analiz et ve YALNIZCA tek bir JSON nesnesi döndür.\n"
+    "Anahtarlar:\n"
+    '  "ozet": 1 cümlelik görev özeti (Türkçe),\n'
+    '  "sohbet": true yalnızca selam/teşekkür gibi iş içermeyen mesajsa, aksi halde false,\n'
+    '  "proje_adi": kullanıcı açıkça ad verdiyse AYNEN o (a-z0-9_); vermediyse konudan kısa İngilizce/ASCII slug öner (pixel_art_64, todo_app). ASLA proje_yaz, duzenle, arastirma, test gibi faz adları kullanma. null yalnızca sohbetse,\n'
+    '  "fazlar": sıralı liste; yalnızca şunlardan: arastirma, proje_yaz, duzenle, test_ve_debug, dokumantasyon_pdf.\n'
+    "      Kullanıcının İSTEMEDİĞİ fazı ekleme. 'bilmiyorsan/olursa internetten ara' KOŞULLU izindir: arastirma EKLEME.\n"
+    "      Sıfırdan kod/proje isteniyorsa proje_yaz; mevcut projede değişiklik/düzeltme duzenle; derle/çalıştır/test test_ve_debug;\n"
+    "      pdf/kitap/rapor isteniyorsa dokumantasyon_pdf,\n"
+    '  "yigin": kullanıcının söylediği dil/çatı listesi (küçük harf, ör. ["c++","qt","qml"]); söylemediyse [],\n'
+    '  "ozellikler": istenen somut davranış/özellikler (kullanıcının kelimeleriyle kısa maddeler),\n'
+    '  "kisitlar": kullanıcının "yapma/kullanma/olmasın" dediği şeyler,\n'
+    '  "internet_arama": "yok" | "gerekirse" | "zorunlu",\n'
+    '  "yeni_proje": true/false.\n'
+    "Hiçbir açıklama, markdown veya ek metin yazma."
+)
+
+
+def _liste(v, n=8, uz=160) -> list[str]:
+    if not isinstance(v, list):
+        return []
+    return [str(x).strip()[:uz] for x in v if isinstance(x, (str, int, float)) and str(x).strip()][:n]
+
+
+def sezgisel_spec(istek: str, aktif: dict | None = None) -> dict:
+    fazlar = dinamik_adim_zinciri_cikar(istek)
+    ad = proje_adi_cikar(istek)
+    if not ad and aktif and aktif.get("ad") and any(f in fazlar for f in ("duzenle", "test_ve_debug")) and "proje_yaz" not in fazlar:
+        ad = aktif["ad"]
+    return {
+        "ozet": (istek or "").strip()[:160], "sohbet": basit_mesaj_mi(istek), "proje_adi": ad, "fazlar": fazlar,
+        "yigin": yigin_tespit(istek), "ozellikler": [], "kisitlar": [], "internet_arama": internet_modu(istek),
+        "yeni_proje": "proje_yaz" in fazlar, "kaynak": "sezgisel",
+    }
+
+
+def _dogrula(llm: dict, taban: dict, istek: str) -> dict:
+    """LLM çıktısını sezgisel tabanla karşılaştırıp uydurmaları ele (özellikle pahalı/yan etkili fazlar)."""
+    spec = dict(taban)
+    spec["kaynak"] = "llm"
+    ozet = llm.get("ozet")
+    if isinstance(ozet, str) and ozet.strip():
+        spec["ozet"] = ozet.strip()[:200]
+    if isinstance(llm.get("sohbet"), bool):
+        spec["sohbet"] = llm["sohbet"] and taban["sohbet"]  # LLM yalnızca sezgi de uygunsa sohbet sayabilir
+    # proje adı: kullanıcının açık adı > LLM adı (metinde geçiyorsa)
+    if not taban["proje_adi"]:
+        ad = llm.get("proje_adi")
+        if isinstance(ad, str) and ad.strip():
+            s = _slug(ad.strip())
+            if len(s) >= 2 and s.lower() not in _AD_STOP and s.lower() not in _FAZ_ADLARI:
+                # Acik ad metinde geciyorsa veya konuya uygun slug ise kabul
+                if s.lower() in (istek or "").lower().translate(_TR) or len(s) >= 4:
+                    spec["proje_adi"] = s
+    # fazlar
+    ham = [f for f in (llm.get("fazlar") or []) if isinstance(f, str) and f in FAZLAR]
+    ham = list(dict.fromkeys(ham))
+    pahali = {"dokumantasyon_pdf", "arastirma", "test_ve_debug"}
+    fazlar = [f for f in ham if f not in pahali or f in taban["fazlar"]]
+    if fazlar:
+        # sezgisel taban pahalı bir fazı kanıtlıyorsa ama LLM atladıysa ekleme (LLM niyeti daha iyi bilir),
+        # yalnızca açık PDF/araştırma isteklerini düşürme: bunlar taban'da varsa geri ekle
+        for f in taban["fazlar"]:
+            if f in ("dokumantasyon_pdf",) and f not in fazlar:
+                fazlar.append(f)
+        spec["fazlar"] = fazlar
+    # LLM yigin uydurmasini ele: pixel art -> python kilidi; metinde gecmeyen dil ekleme
+    llm_y = [y.lower() for y in _liste(llm.get("yigin"), 8, 30)]
+    if _pixel_art_istegi(istek) and not re.search(r"\b(c\+\+|cpp|qt|qml)\b", (istek or "").lower()):
+        spec["yigin"] = ["python"]
+    else:
+        grounded = []
+        raw = (istek or "").lower()
+        for y in llm_y:
+            # yigin etiketi istekte veya tabanda yoksa at (halusinasyon)
+            if y in (taban.get("yigin") or []):
+                grounded.append(y)
+            elif y in raw or y.replace("+", "p") in raw:
+                grounded.append(y)
+            elif y == "c++" and ("c++" in raw or "cpp" in raw):
+                grounded.append(y)
+        spec["yigin"] = list(dict.fromkeys((taban.get("yigin") or []) + grounded))[:8]
+
+    spec["ozellikler"] = _liste(llm.get("ozellikler"))
+    spec["kisitlar"] = _liste(llm.get("kisitlar"))
+    net = llm.get("internet_arama")
+    if taban["internet_arama"] != "yok":
+        spec["internet_arama"] = taban["internet_arama"]
+    elif net in ("gerekirse", "zorunlu") and re.search(r"internet|web|google|online|net\b|ara(ma|ştır)", (istek or "").lower()):
+        spec["internet_arama"] = "gerekirse"
+    if isinstance(llm.get("yeni_proje"), bool):
+        spec["yeni_proje"] = llm["yeni_proje"] or "proje_yaz" in spec["fazlar"]
+    return spec
+
+
+def gorev_coz(istek: str, onceki_baglam=None, proje_ozeti: str = "", llm_kullan: bool | None = None) -> dict:
+    """İstekten görev tanımı (spec) üretir. Hiçbir koşulda istisna fırlatmaz."""
+    aktif = aktif_proje_oku()
+    anahtar = hashlib.sha1(f"{istek}|{aktif.get('ad')}".encode("utf-8")).hexdigest()
+    if anahtar in _CACHE:
+        return dict(_CACHE[anahtar])
+    taban = sezgisel_spec(istek, aktif)
+    kullan = config.DINAMIK_ANLAMA if llm_kullan is None else llm_kullan
+    if kullan and not taban["sohbet"]:
+        baglam = ""
+        if aktif.get("ad"):
+            baglam += f"Aktif proje: {aktif['ad']} (yığın: {', '.join(aktif.get('yigin') or []) or '?'})\n"
+        if proje_ozeti:
+            baglam += f"Proje hafızası:\n{proje_ozeti[:500]}\n"
+        try:
+            msg = ollama_chat(config.PLANNER_MODEL, [
+                {"role": "system", "content": _SISTEM},
+                {"role": "user", "content": f"{baglam}Kullanıcı mesajı:\n{istek}"},
+            ], temperature=0.0, num_predict=700, json_modu=True)
+            veri = json_cikar(msg.get("content") or "", dict)
+            if isinstance(veri, dict):
+                taban = _dogrula(veri, taban, istek)
+        except Exception:
+            pass  # LLM yok/bozuk: sezgisel spec ile devam
+    if not taban.get("fazlar") and not taban.get("sohbet") and len((istek or "").strip()) > 3:
+        taban["fazlar"] = ["arastirma"] if len((istek or "")) > 80 else []
+    _CACHE[anahtar] = dict(taban)
+    return taban

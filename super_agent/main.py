@@ -1,0 +1,394 @@
+from .session import session_mgr
+from .planner import plan_olustur
+from .executor import adimi_uygula
+from .config import (
+    CONTEXT_TURNS, CLI_RENK, PLANNER_ESCALATION, EXECUTOR_ESCALATION, MAX_FIX_LOOPS,
+    ESCALATE_PLANNER_AFTER, ESCALATE_EXECUTOR_AFTER, AYNI_HATA_LIMITI,
+)
+from .memory import proje_ozeti_metni
+from . import knowledge as kb
+from . import learner
+from . import verifier
+from . import anlayici
+from .llm import model_var_mi, ollama_chat
+from . import model_secici
+from .ortam import kurulum_onerisi
+from .workflow import faz_aciklama
+from pathlib import Path
+import re
+import time
+import json
+import sys
+import super_agent.config as cfg
+
+# Geriye dönük dışa aktarım
+from .planner import _niyet  # noqa: F401
+
+
+class C:
+    if CLI_RENK and sys.stdout.isatty():
+        R, B, DIM = "\033[0m", "\033[1m", "\033[2m"
+        CYAN, GREEN, YELLOW, RED = "\033[36m", "\033[32m", "\033[33m", "\033[31m"
+        MAGENTA, BLUE, WHITE = "\033[35m", "\033[34m", "\033[97m"
+    else:
+        R = B = DIM = CYAN = GREEN = YELLOW = RED = MAGENTA = BLUE = WHITE = ""
+
+
+def _plan_ve_uygula(istek: str, onceki_baglam, proje_ozeti, hafiza_notlari, faz=None, spec=None, kok=None):
+    etiket = f" [{faz}]" if faz else ""
+    print(f"{C.CYAN}[*]{C.R} Plan{etiket} ({C.DIM}{cfg.PLANNER_MODEL}{C.R})")
+    plan = plan_olustur(istek, onceki_baglam=onceki_baglam, proje_ozeti=proje_ozeti,
+                        hafiza_notlari=hafiza_notlari, faz=faz, spec=spec)
+    if not plan:
+        return [], [], False
+    print(f"{C.GREEN}[*]{C.R} {len(plan)} adım — exec={C.DIM}{cfg.EXECUTOR_MODEL}{C.R}")
+    for i, a in enumerate(plan, 1):
+        print(f"{C.DIM}    {i}. {a.get('aciklama', '')[:110]}{C.R}")
+
+    ozetler, kayitlar, tum_ok = [], [], True
+    for i, adim in enumerate(plan):
+        print(f"{C.YELLOW}{C.B}[{i+1}/{len(plan)}]{C.R} {adim['aciklama'][:120]}")
+        ozet, basarili = adimi_uygula(adim, ozetler, spec=spec, kok=kok)
+        if not basarili:  # 2.9.0: başarısız adım bir kez hata bağlamıyla yeniden denenir
+            print(f"{C.YELLOW}[~]{C.R} {C.DIM}yeniden deneniyor: {ozet[:120]}{C.R}")
+            adim2 = dict(adim, aciklama=f"{adim['aciklama']}\n[ÖNCEKİ DENEME BAŞARISIZ: {ozet[:300]}] Farklı/doğru şekilde uygula.")
+            ozet, basarili = adimi_uygula(adim2, ozetler, spec=spec, kok=kok)
+        ozetler.append(ozet)
+        kayitlar.append({"aciklama": adim["aciklama"], "ozet": ozet[:500], "basarili": basarili})
+        if not basarili:
+            print(f"{C.RED}[-]{C.R} {ozet[:160]}")
+            tum_ok = False
+            break
+        print(f"{C.GREEN}    ✓{C.R} {C.DIM}{' '.join(ozet.split())[:120]}{C.R}")
+    return plan, kayitlar, tum_ok
+
+
+def _hata_ogren(hatalar: str, proje: str | None, dongu: int):
+    if not hatalar:
+        return
+    try:
+        kb.ekle("ders", f"Tur {dongu} ({proje}):\n{hatalar[:3000]}", title=f"fix-{dongu}", source="verifier",
+                tags="hata derleme", importance=1.0)
+    except Exception:
+        pass
+
+
+def _model_yukselt(mevcut_ayar: str, hedef: str, rol: str) -> str | None:
+    """VRAM politikasına uygun yükseltme; 4GB kartta ağır model varsayılan kapalı."""
+    y = model_secici.guvenli_yukselt(mevcut_ayar, hedef, rol)
+    if not y:
+        if hedef and not model_var_mi(hedef):
+            print(f"{C.DIM}[*] {rol} yükseltmesi atlandı: {hedef} kurulu değil{C.R}")
+        elif hedef:
+            print(f"{C.DIM}[*] {rol} yükseltmesi atlandı (VRAM/politika): {hedef} — SUPER_AGENT_ESKALASYON=1 ile aç{C.R}")
+        return None
+    if getattr(cfg, mevcut_ayar) == y:
+        return None
+    print(f"{C.YELLOW}[*] {rol} → {y}{C.R} {C.DIM}(VRAM~{model_secici._vram_tahmini(y):.1f}GB){C.R}")
+    return y
+
+
+def _self_healing(kullanici_istegi: str, proje_adi, onceki_baglam, kayitlar, derin: bool = True, spec=None, kok=None):
+    """Doğrula → (kod hatası varsa) onar → tekrar doğrula. Ortam eksikse DÖNGÜ YOK, kurulum önerisi verilir."""
+    from . import onarim
+    spec = spec or {}
+    dogrulama, onceki_imza, ayni_imza = None, "", 0
+    denemeler: list[str] = []
+    bos_tur = 0
+    eski_modeller = (cfg.PLANNER_MODEL, cfg.EXECUTOR_MODEL)
+    try:
+        for dongu in range(1, MAX_FIX_LOOPS + 1):
+            print(f"{C.MAGENTA}[*] Doğrulama/düzeltme {dongu}/{MAX_FIX_LOOPS}{C.R}")
+            dogrulama = verifier.dogrula(kok or proje_adi, derin=derin)
+            if dogrulama.get("basarili"):
+                print(f"{C.GREEN}[✓] Geçti:{C.R} {dogrulama.get('proje')} diller={dogrulama.get('diller')} ({dogrulama.get('dosya_sayisi')} dosya)")
+                return dogrulama, True
+            if dogrulama.get("durum") == "ortam_eksik":
+                print(f"{C.YELLOW}[!] Ortam eksik (kod hatası değil): {'; '.join(dogrulama.get('ortam_detay') or [])[:300]}{C.R}")
+                return dogrulama, False
+
+            hatalar = dogrulama.get("hatalar") or "Doğrulama başarısız"
+            imza = verifier.hata_imzasi(hatalar)
+            ayni_imza = ayni_imza + 1 if (imza and imza == onceki_imza) else 0
+            onceki_imza = imza
+            print(f"{C.RED}[!]{C.R} {C.DIM}{hatalar[:700]}{C.R}")
+            _hata_ogren(hatalar, dogrulama.get("proje"), dongu)
+
+            if ayni_imza + 1 >= AYNI_HATA_LIMITI:
+                print(f"{C.RED}[-] Aynı hata {ayni_imza + 1} kez tekrarlandı; döngü durduruluyor.{C.R}")
+                return dogrulama, False
+            if dongu >= ESCALATE_PLANNER_AFTER or ayni_imza >= 1:
+                y = _model_yukselt("PLANNER_MODEL", PLANNER_ESCALATION, "Planner")
+                if y:
+                    cfg.PLANNER_MODEL = y
+            if dongu >= ESCALATE_EXECUTOR_AFTER or ayni_imza >= 1:
+                y = _model_yukselt("EXECUTOR_MODEL", EXECUTOR_ESCALATION, "Executor")
+                if y:
+                    cfg.EXECUTOR_MODEL = y
+
+            sonuc = onarim.onar(spec, dogrulama.get("proje") or kok, dogrulama, kullanici_istegi, tur=dongu, onceki=denemeler)
+            for u in sonuc["uygulanan"]:
+                print(f"{C.GREEN}    ✎{C.R} {u}")
+            for b in sonuc["basarisiz"]:
+                print(f"{C.RED}    ✗{C.R} {b}")
+            denemeler.append(f"{sonuc['aciklama']} | uygulanan={sonuc['uygulanan']} | basarisiz={sonuc['basarisiz']}"[:300])
+            kayitlar.append({"aciklama": f"onarım tur {dongu}: {sonuc['aciklama'][:100]}", "ozet": "; ".join(sonuc["uygulanan"])[:400],
+                             "basarili": bool(sonuc["uygulanan"])})
+            bos_tur = bos_tur + 1 if not sonuc["uygulanan"] else 0
+            if bos_tur >= 2:
+                print(f"{C.RED}[-] Model iki tur üst üste uygulanabilir düzeltme üretemedi; duruyorum.{C.R}")
+                return dogrulama, False
+    finally:
+        cfg.PLANNER_MODEL, cfg.EXECUTOR_MODEL = eski_modeller  # yükseltme kalıcı olmasın
+    return dogrulama, False
+
+
+def _faz_istek(faz: str, kullanici_istegi: str, onceki_ozet: str) -> str:
+    if faz == "arastirma":
+        return (f"{kullanici_istegi}\n\n[FAZ: araştirma] Yalnızca web_ara/web_getir/ogren ile bilgi topla. "
+                "Kod veya PDF yazma (kullanıcı PDF istemedikçe).")
+    if faz == "proje_yaz":
+        return (f"{kullanici_istegi}\n\n[FAZ: proje_yaz] Gerçek kaynak dosyaları yaz (klasor_olustur, dosya_yaz). "
+                f"PDF yazma.\nÖnceki bağlam:\n{onceki_ozet[:2000]}")
+    if faz == "duzenle":
+        return (f"{kullanici_istegi}\n\n[FAZ: duzenle] Mevcut projede metin_degistir/dosya_yaz ile değişiklik yap.\n{onceki_ozet[:1500]}")
+    if faz == "test_ve_debug":
+        return (f"{kullanici_istegi}\n\n[FAZ: test_ve_debug] proje_tani_ve_test_et veya komut_calistir ile derle/test et; hataları düzelt.")
+    if faz == "dokumantasyon_pdf":
+        return (f"{kullanici_istegi}\n\n[FAZ: dokumantasyon_pdf] pdf_olustur ile kılavuz/rapor üret.\nBağlam:\n{onceki_ozet[:2500]}")
+    return kullanici_istegi
+
+
+def _calistirma_notu(kok: Path | None) -> str:
+    """Projenin nasıl derlenip çalıştırılacağı (gerçek dosyalardan çıkarılır)."""
+    if not kok or not kok.is_dir():
+        return ""
+    ad = kok.name
+    if (kok / "CMakeLists.txt").exists():
+        m = re.search(r"add_executable\(\s*([\w.-]+)|qt_add_executable\(\s*([\w.-]+)", (kok / "CMakeLists.txt").read_text(encoding="utf-8", errors="ignore"))
+        exe = next((g for g in (m.groups() if m else ()) if g), ad)
+        return f"cd {ad} && cmake -S . -B build && cmake --build build && ./build/{exe}"
+    if (kok / "Cargo.toml").exists():
+        return f"cd {ad} && cargo run"
+    if (kok / "package.json").exists():
+        return f"cd {ad} && npm install && npm start"
+    if (kok / "go.mod").exists():
+        return f"cd {ad} && go run ."
+    for g in ("main.py", "app.py", "__main__.py"):
+        if (kok / g).exists():
+            return f"cd {ad} && python3 {g}"
+    return ""
+
+
+def _sohbet_yaniti(istek: str) -> str:
+    try:
+        m = ollama_chat(cfg.PLANNER_MODEL, [
+            {"role": "system", "content": "Kısa, samimi Türkçe yanıt ver. Araç/plan yok."},
+            {"role": "user", "content": istek}], temperature=0.3, num_predict=200)
+        return (m.get("content") or "").strip() or "Merhaba! Nasıl yardımcı olabilirim?"
+    except Exception:
+        return "Merhaba! Nasıl yardımcı olabilirim?"
+
+
+def super_agent(kullanici_istegi: str) -> str:
+    if not session_mgr.current_session_id:
+        session_mgr.create_session("Yeni Görev")
+
+    # 4GB VRAM: baslangicta hafif modelleri sec; agir yalnizca eskalasyonda
+    model_secici.baslangic_modelleri_ayarla(kullanici_istegi)
+
+    onceki_baglam = session_mgr.get_recent_context(CONTEXT_TURNS)
+    t_bas = time.time()
+    session_mgr.add_turn("user", kullanici_istegi)
+    session_mgr.save()
+
+    print(f"{C.CYAN}{C.B}[*]{C.R} İstek: {C.WHITE}{kullanici_istegi}{C.R}")
+    print(f"{C.DIM}    plan={cfg.PLANNER_MODEL} exec={cfg.EXECUTOR_MODEL} "
+          f"vram={model_secici.VRAM_LIMIT_GB}G eskalasyon={'acik' if model_secici.ESKALASYON_IZIN else 'kapali'}{C.R}")
+
+    spec = anlayici.gorev_coz(kullanici_istegi, onceki_baglam, proje_ozeti_metni())
+    if spec.get("sohbet"):
+        yanit = _sohbet_yaniti(kullanici_istegi)
+        session_mgr.add_turn("assistant", yanit, {"basarili": True, "zincir": []})
+        session_mgr.save()
+        return yanit
+
+    zincir = list(spec.get("fazlar") or []) or ["arastirma"]
+    print(f"{C.DIM}    anlama={spec.get('kaynak')} zincir={zincir} proje={spec.get('proje_adi')} "
+          f"yığın={spec.get('yigin')} internet={spec.get('internet_arama')}{C.R}")
+
+    proje_adi = spec.get("proje_adi") or (anlayici.aktif_proje_oku().get("ad") if "proje_yaz" not in zincir else None)
+    kok_yol = (cfg.PROJECT_ROOT / proje_adi) if proje_adi else None
+    kok = str(kok_yol) if kok_yol else None
+    kayitlar, dogrulama, tum_ok, birikim = [], None, True, []
+
+    for idx, faz in enumerate(zincir, 1):
+        print(f"{C.CYAN}[*] Adım {idx}/{len(zincir)} — {faz_aciklama(faz)} ({faz}){C.R}")
+        istek_f = _faz_istek(faz, kullanici_istegi, "\n".join(birikim[-6:]))
+        haf = learner.hafiza_baglami(istek_f, session_mgr.current_session_id, session_mgr.pencere_baslangic_zamani())
+        planner_faz = {"arastirma": "arastirma", "proje_yaz": "proje", "duzenle": "duzenle",
+                       "test_ve_debug": "test", "dokumantasyon_pdf": "pdf"}.get(faz)
+
+        if faz == "test_ve_debug":
+            dogrulama, ok = _self_healing(kullanici_istegi, proje_adi, onceki_baglam, kayitlar, derin=True, spec=spec, kok=kok)
+            tum_ok = tum_ok and ok
+            birikim.append((dogrulama or {}).get("hatalar") or "test ok")
+            continue
+
+        _, k, ok = _plan_ve_uygula(istek_f, onceki_baglam, proje_ozeti_metni(), haf, faz=planner_faz, spec=spec, kok=kok)
+        kayitlar.extend(k)
+        tum_ok = tum_ok and ok
+        birikim.extend(x["ozet"] for x in k[-3:])
+
+        if faz in ("proje_yaz", "duzenle") and kok_yol and kok_yol.is_dir():
+            anlayici.aktif_proje_yaz(proje_adi, kok, spec.get("yigin"), kullanici_istegi)
+        if faz in ("proje_yaz", "duzenle") and "test_ve_debug" not in zincir:
+            print(f"{C.DIM}[*] Temel derleme kontrolü (otomatik){C.R}")
+            dogrulama, ok2 = _self_healing(kullanici_istegi, proje_adi, onceki_baglam, kayitlar, derin=False, spec=spec, kok=kok)
+            tum_ok = tum_ok and (ok2 or (dogrulama or {}).get("durum") == "ortam_eksik")
+
+    dogrulandi = bool(dogrulama and dogrulama.get("basarili"))
+    kok_p = Path(dogrulama["proje"]) if dogrulama and dogrulama.get("proje") else kok_yol
+    if dogrulandi:
+        sonuc = (f"Tamamlandı ve doğrulandı. Proje: {dogrulama.get('proje')} diller={dogrulama.get('diller')} dosya={dogrulama.get('dosya_sayisi')}")
+        nasil = _calistirma_notu(kok_p)
+        if nasil:
+            sonuc += f"\nÇalıştırmak için: {nasil}"
+    elif dogrulama and dogrulama.get("durum") == "ortam_eksik":
+        komutlar = [kurulum_onerisi(e) for e in dogrulama.get("ortam_eksik") or []]
+        sonuc = ("Kod yazıldı ancak bu makinede DERLENEMEDİ: ortam eksik (kod hatası değil).\n"
+                 f"Eksikler: {'; '.join(dogrulama.get('ortam_detay') or [])}\n"
+                 "Kurulum için (kendiniz çalıştırın):\n" + "\n".join(f"  {k}" for k in komutlar))
+        nasil = _calistirma_notu(kok_p)
+        if nasil:
+            sonuc += f"\nKurduktan sonra: {nasil}"
+    elif dogrulama:
+        sonuc = f"Tamamlanamadı — kalan engel:\n{(dogrulama.get('hatalar') or '')[:1200]}"
+        tum_ok = False
+    else:
+        son = kayitlar[-1]["ozet"] if kayitlar else "OK"
+        sonuc = f"İşlem tamamlandı. {son[:800]}"
+    if dogrulama and dogrulama.get("uyarilar"):
+        sonuc += "\nUyarılar: " + "; ".join(dogrulama["uyarilar"][:3])
+
+    session_mgr.add_turn("assistant", sonuc, {
+        "basarili": tum_ok, "zincir": zincir, "adimlar": kayitlar[:50],
+        "dogrulama": {k: dogrulama.get(k) for k in ("basarili", "durum", "proje", "dosya_sayisi", "diller")} if dogrulama else None,
+    })
+    session_mgr.save()
+    learner.gorev_ogren(kullanici_istegi, sonuc, kayitlar, tum_ok, time.time() - t_bas, session_mgr.current_session_id,
+                        dogrulandi=dogrulandi or not dogrulama)
+    return sonuc
+
+
+def komut_isle(user_input: str) -> bool:
+    parcalar = user_input.strip().split(maxsplit=1)
+    komut, arg = parcalar[0].lower(), (parcalar[1].strip() if len(parcalar) > 1 else "")
+    if komut == "/hafiza":
+        notlar = kb.ara(arg, k=8) if arg else []
+        if not arg:
+            print("Kullanım: /hafiza <konu>")
+        for n in notlar:
+            print(f"- [{n['kind']}] {n['title'] or n['source']}: {' '.join(n['content'].split())[:200]}")
+    elif komut == "/proje":
+        if arg:
+            anlayici.aktif_proje_yaz(arg, str(cfg.PROJECT_ROOT / arg), [], "elle seçildi")
+        print(f"Aktif proje: {anlayici.aktif_proje_oku().get('ad') or '-'}")
+    elif komut == "/temizle":
+        turler = arg.split() or ["yontem"]
+        print(f"Silinen not: {kb.tur_sil(turler)} (türler: {', '.join(turler)})")
+    elif komut == "/durum":
+        ist = kb.istatistik()
+        print(f"Hafıza: {ist['toplam_not']} | plan={cfg.PLANNER_MODEL} exec={cfg.EXECUTOR_MODEL}")
+    elif komut == "/model":
+        par = arg.split()
+        if not par:
+            print(f"planner={cfg.PLANNER_MODEL}\nexecutor={cfg.EXECUTOR_MODEL}")
+        elif par[0] in ("planner", "plan") and len(par) > 1:
+            cfg.PLANNER_MODEL = par[1]
+            print(f"Planner: {cfg.PLANNER_MODEL}")
+        elif par[0] in ("executor", "exec") and len(par) > 1:
+            cfg.EXECUTOR_MODEL = par[1]
+            print(f"Executor: {cfg.EXECUTOR_MODEL}")
+        elif par[0] == "tek":
+            cfg.PLANNER_MODEL = cfg.EXECUTOR_MODEL
+            print(f"Tek model: {cfg.EXECUTOR_MODEL}")
+    elif komut == "/benchmark":
+        from . import benchmark
+        print(benchmark.rapor(benchmark.calistir("tam" if arg.lower() == "tam" else "hizli")))
+    elif komut == "/zeka":
+        from . import benchmark
+        print(benchmark.gecmis_raporu())
+    elif komut == "/ogren":
+        bilgiler = learner.llm_ile_damitla(
+            "\n".join(f"{t.get('role')}: {t.get('content')}" for t in session_mgr.history[-12:]),
+            session_mgr.current_session_id,
+        )
+        print("\n".join(f"- {b}" for b in bilgiler) if bilgiler else "Yeni yok.")
+    elif komut in ("/oku", "/tara"):
+        if not arg:
+            print(f"Kullanım: {komut} <url|dosya>")
+        else:
+            from .araclar.ogrenme import makale_ogren, dokuman_tara
+            print(json.dumps(json.loads(makale_ogren(arg) if komut == "/oku" else dokuman_tara(arg)),
+                             ensure_ascii=False, indent=2))
+    else:
+        return False
+    return True
+
+
+def gecmisi_goster(limit: int = CONTEXT_TURNS) -> None:
+    for t in session_mgr.history[-limit:]:
+        rol = "Siz" if t.get("role") == "user" else "Agent"
+        print(f"[{t.get('time', '?')}] {rol}: {' '.join(str(t.get('content', '')).split())[:220]}")
+
+
+def main():
+    from .config import VERSION
+    print(f"""
+{C.CYAN}{C.B}╔══════════════════════════════════════════╗
+║      Super Agent {VERSION}  ·  CLI          ║
+╚══════════════════════════════════════════╝{C.R}
+{C.DIM}/gecmis /yeni /hafiza /durum /model /proje /temizle /oku /tara /ogren
+Dinamik zincir: arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_pdf
+Çıkış: çık | q{C.R}
+""")
+    sid = session_mgr.devam_et_veya_olustur("Yeni Görev")
+    kb.bakim()
+    if session_mgr.history:
+        print(f"{C.GREEN}[*]{C.R} Oturum {sid} ({len(session_mgr.history)} kayıt)")
+
+    while True:
+        try:
+            raw = input(f"{C.BLUE}{C.B}Siz:{C.R} ").strip()
+            if raw.lower().startswith("model ") and not raw.startswith("/"):
+                raw = "/" + raw
+            komut = raw.lower()
+            if komut in ("çık", "exit", "quit", "q"):
+                break
+            if not raw:
+                continue
+            if komut == "/gecmis":
+                gecmisi_goster()
+                continue
+            if komut.split()[0] in ("/hafiza", "/durum", "/benchmark", "/zeka", "/ogren", "/oku", "/tara", "/model", "/proje", "/temizle"):
+                komut_isle(raw)
+                continue
+            if komut == "/yeni":
+                session_mgr.save()
+                print(f"{C.GREEN}[*]{C.R} {session_mgr.create_session('Yeni Görev')}")
+                continue
+            print(f"\n{C.MAGENTA}{C.B}Agent:{C.R} {super_agent(raw)}\n")
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            print(f"{C.RED}Hata:{C.R} {e}")
+            if session_mgr.current_session_id:
+                session_mgr.add_turn("assistant", f"Hata: {e}", {"basarili": False})
+                session_mgr.save()
+    session_mgr.save()
+    print(f"{C.DIM}Kayıt edildi.{C.R}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,9 @@
+# Zorunlu
+requests
+# Opsiyonel
+pypdf          # PDF okuma
+python-docx    # DOCX okuma
+openpyxl       # Excel (xlsx) okuma
+selenium       # Tarayıcı + form doldurma
+reportlab      # Türkçe PDF yazma
+fpdf2          # reportlab alternatifi

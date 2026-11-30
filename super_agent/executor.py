@@ -1,0 +1,460 @@
+"""Executor: tek adımı araç çağrılarıyla uygular.
+
+2.9.0:
+- Sistem prompt'u artık SABİT Python örnekleri içermez (model C++/Qt isteğinde bile main.py yazıyordu);
+  proje kökü, yığın, kısıtlar, ortam ve gerçek dosya listesinden dinamik kurulur.
+- Dosya/komut adımı araç çağırmadan "bitti" diyemez (özür/"bilgi yetersiz" yanıtları başarı sayılmaz);
+  ayrıştırılamayan araç-JSON'u başarı sayılmaz, model yeniden uyarılır.
+- Bir turdaki TÜM çağrılar çalıştırılır (eski sürüm limit aşılınca çağrıları sessizce atıyordu).
+- Alias tablosu düzeltildi (kod_ara→sorgu, dosya_tasi/dosya_kopyala→kaynak/hedef); atılan parametreler uyarı olarak döner.
+- Bilinmeyen araçta en yakın gerçek araç önerilir; LLM hatası adımı çökertmez, başarısız adım olarak döner.
+- Özet modelin laflarından değil gerçek araç sonuçlarından üretilir.
+"""
+import difflib
+import hashlib
+import inspect
+import json
+import re
+import time
+
+from . import config as cfg
+from .anlayici import dizin_ozeti
+from .learner import arac_sonucu_ogren, hafiza_baglami
+from .llm import arac_cagrisi_gibi_mi, metinden_tool_yakala, thinking_log, ollama_chat
+from .memory import proje_ozeti_metni
+from .ortam import ortam_ozeti
+from .registry import araclari_sec
+from .session import session_mgr
+from .tools import GRUP_HARITASI, TOOL_MAP, TOOLS
+
+
+def _yapilandirilmis_ozet(ad: str, sonuc_metin: str) -> str:
+    """Uzun araç çıktısından dosya yolu / hata satırı / kısa özet çıkar."""
+    s = sonuc_metin or ""
+    parcalar = [f"{ad}:"]
+    try:
+        data = json.loads(s)
+        if isinstance(data, dict):
+            for k in ("dosya", "dosya_yolu", "klasor", "proje", "basarili", "hata", "ozet", "komut", "cikis_kodu", "diller"):
+                if k in data and data[k] not in (None, ""):
+                    parcalar.append(f"{k}={str(data[k])[:120]}")
+            if isinstance(data.get("hatalar"), list) and data["hatalar"]:
+                h0 = data["hatalar"][0]
+                if isinstance(h0, dict):
+                    parcalar.append(f"hata0={h0.get('dosya')}:{h0.get('satir')} {h0.get('hata_mesaji') or h0.get('mesaj')}")
+            if "yazilan" in data:
+                parcalar.append("yazilan=" + ",".join(map(str, data["yazilan"][:6])))
+            return " ".join(str(x) for x in parcalar)[:500]
+    except Exception:
+        pass
+    yollar = re.findall(r"[\w./-]+\.(?:rs|py|qml|go|ts|js|dart|cpp|h|ino|pdf|png)", s)
+    hatalar = re.findall(r"[\w./-]+\.\w+:\d+", s)
+    if yollar:
+        parcalar.append("dosyalar=" + ",".join(list(dict.fromkeys(yollar))[:6]))
+    if hatalar:
+        parcalar.append("satirlar=" + ",".join(list(dict.fromkeys(hatalar))[:6]))
+    parcalar.append(s[:200].replace("\n", " "))
+    return " ".join(parcalar)[:500]
+
+
+def _cagri_imza(ad: str, args: dict) -> str:
+    try:
+        s = json.dumps({"ad": ad, "args": args}, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        s = f"{ad}:{args}"
+    return hashlib.md5(s.encode("utf-8")).hexdigest()
+
+
+def _pdf_adimi_mi(aciklama: str) -> bool:
+    t = (aciklama or "").lower()
+    if any(k in t for k in ("web_ara", "web_getir", "hatirla", "ogren ", "belge_oku", "araştır", "arastir")):
+        if "pdf_olustur" not in t and not re.search(r"pdf\s*(oluştur|olustur|yaz)", t):
+            return False
+    return "pdf_olustur" in t or bool(re.search(r"pdf\s*(oluştur|olustur|yaz)", t))
+
+
+def _arastirma_adimi_mi(aciklama: str) -> bool:
+    t = (aciklama or "").lower()
+    if _pdf_adimi_mi(aciklama):
+        return False
+    return any(k in t for k in ("web_ara", "web_getir", "ara ", "araştır", "arastir", "kaynak", "özetle", "ozetle"))
+
+
+def _form_adimi_mi(aciklama: str) -> bool:
+    t = (aciklama or "").lower()
+    return any(k in t for k in ("form", "giriş", "giris", "login", "kayıt", "kayit", "tarayici", "selenium"))
+
+
+def _kod_adimi_mi(aciklama: str) -> bool:
+    """Dosya/klasör/komut işi içeren (araç çağırması ZORUNLU) adım mı?"""
+    t = (aciklama or "").lower()
+    return bool(re.search(r"dosya_yaz|klasor_olustur|klasör|klasor|komut_calistir|metin_degistir|dosya_oku|\byaz\b|oluştur|olustur|"
+                          r"derle|çalıştır|calistir|\.\w{1,5}\b", t)) and not _arastirma_adimi_mi(aciklama) and not _pdf_adimi_mi(aciklama)
+
+
+_RED_RE = re.compile(r"(özür dilerim|ozur dilerim|yeterli değil|yeterli degil|lütfen (daha fazla|ilk adımı|projeyi)|"
+                     r"i('m| am) sorry|i cannot|bilgi(ler)? yetersiz|hazırım\.? lütfen|talimatları aldım)", re.I)
+
+ALIAS_BY_TOOL = {
+    "klasor_olustur": {"klasor": "klasor_yolu", "yol": "klasor_yolu", "path": "klasor_yolu", "dizin": "klasor_yolu",
+                       "klasor_adi": "klasor_yolu", "directory": "klasor_yolu", "folder": "klasor_yolu", "dir": "klasor_yolu"},
+    "dosya_oku": {"yol": "dosya_yolu", "path": "dosya_yolu", "file": "dosya_yolu", "dosya": "dosya_yolu", "filepath": "dosya_yolu"},
+    "dosya_yaz": {"yol": "dosya_yolu", "path": "dosya_yolu", "file": "dosya_yolu", "dosya": "dosya_yolu", "filepath": "dosya_yolu",
+                  "dosya_adi": "dosya_yolu", "filename": "dosya_yolu", "content": "icerik", "text": "icerik", "body": "icerik",
+                  "code": "icerik", "kod": "icerik"},
+    "dosya_sil": {"yol": "dosya_yolu", "path": "dosya_yolu", "file": "dosya_yolu", "dosya": "dosya_yolu", "filepath": "dosya_yolu"},
+    "dosya_tasi": {"src": "kaynak", "source": "kaynak", "from": "kaynak", "yol": "kaynak", "dosya": "kaynak", "dosya_yolu": "kaynak",
+                   "dst": "hedef", "dest": "hedef", "destination": "hedef", "target": "hedef", "to": "hedef"},
+    "dosya_kopyala": {"src": "kaynak", "source": "kaynak", "from": "kaynak", "yol": "kaynak", "dosya": "kaynak", "dosya_yolu": "kaynak",
+                      "dst": "hedef", "dest": "hedef", "destination": "hedef", "target": "hedef", "to": "hedef"},
+    "mevcut_dosyalari_listele": {"yol": "klasor", "path": "klasor", "dizin": "klasor", "directory": "klasor", "folder": "klasor",
+                                 "dir": "klasor", "klasor_yolu": "klasor"},
+    "dosya_ara": {"yol": "klasor", "path": "klasor", "dizin": "klasor", "directory": "klasor", "folder": "klasor", "dir": "klasor",
+                  "klasor_yolu": "klasor", "pattern": "desen", "glob": "desen", "sorgu": "desen"},
+    "kod_ara": {"yol": "klasor", "path": "klasor", "dizin": "klasor", "directory": "klasor", "folder": "klasor", "dir": "klasor",
+                "klasor_yolu": "klasor", "pattern": "sorgu", "query": "sorgu", "desen": "sorgu", "aranan": "sorgu", "q": "sorgu"},
+    "komut_calistir": {"cmd": "komut", "command": "komut", "shell": "komut", "komut_satiri": "komut", "timeout": "zaman_asimi"},
+    "web_ara": {"q": "sorgu", "query": "sorgu", "aranan": "sorgu", "desen": "sorgu"},
+    "web_getir": {"link": "url", "adres": "url", "uri": "url"},
+    "hatirla": {"q": "sorgu", "query": "sorgu"},
+    "metin_degistir": {"file": "dosya_yolu", "path": "dosya_yolu", "yol": "dosya_yolu", "dosya": "dosya_yolu", "old": "eski", "new": "yeni",
+                       "old_str": "eski", "new_str": "yeni"},
+}
+
+
+def _arac_args_normalle_ayrintili(ad: str, args: dict) -> tuple[dict, list[str]]:
+    """Araca özel alias eşlemesi. Döner: (temiz_args, atılan_anahtarlar)."""
+    if not isinstance(args, dict):
+        return {}, []
+    alias = ALIAS_BY_TOOL.get(ad, {})
+    out = {}
+    for k, v in args.items():
+        key = alias.get(k, k)
+        if key in out and k in alias:  # doğru ad zaten varsa takma adla ezme
+            continue
+        out[key] = v
+    fn = TOOL_MAP.get(ad)
+    if fn is None:
+        return out, []
+    real_fn = getattr(fn, "__wrapped__", fn)
+    try:
+        sig = inspect.signature(real_fn)
+        if any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in sig.parameters.values()):
+            return out, []
+        izinli = set(sig.parameters)
+        return {k: v for k, v in out.items() if k in izinli}, [k for k in out if k not in izinli]
+    except Exception:
+        return out, []
+
+
+def _arac_args_normalle(ad: str, args: dict) -> dict:
+    return _arac_args_normalle_ayrintili(ad, args)[0]
+
+
+def _arac_basarili(sonuc) -> bool:
+    if sonuc is None:
+        return False
+    s = sonuc if isinstance(sonuc, str) else str(sonuc)
+    try:
+        data = json.loads(s)
+        if isinstance(data, dict):
+            if data.get("hata") or data.get("basarili") is False or data.get("dogrulandi") is False:
+                return False
+            if "cikis_kodu" in data and data["cikis_kodu"] not in (0, "0", None):
+                return False
+            return True
+    except Exception:
+        pass
+    low = s.lower()
+    return not ('"hata"' in low or "error:" in low or "traceback" in low)
+
+
+def _hedef_anahtar(ad: str, args: dict) -> str:
+    if ad == "komut_calistir":
+        return "komut"
+    for k in ("dosya_yolu", "klasor_yolu", "kaynak", "hedef", "url", "sorgu"):
+        if args.get(k):
+            return f"{ad}:{args[k]}"
+    return ad
+
+
+def _sistem_prompt(spec: dict | None, kok: str | None, kod: bool, arastirma: bool, pdf_final: bool) -> str:
+    spec = spec or {}
+    yigin = ", ".join(spec.get("yigin") or []) or "belirtilmedi"
+    kisit = "; ".join(spec.get("kisitlar") or []) or "yok"
+    p = ["Sen tek adım uygulayan bir Executor'sun. SADECE verilen adımı uygula; her iş için ARAÇ ÇAĞIR, açıklama yazma.\n"]
+    if kod:
+        p.append(
+            f"Proje klasörü: {kok or '(adımda belirtilen yol)'} — dosyaları DOĞRUDAN buraya yaz (göreli yol kullan).\n"
+            f"Teknoloji yığını: {yigin}. Kısıtlar: {kisit}. Adımda ve istekte olmayan dil/çatı KULLANMA.\n"
+            f"ORTAM:\n{ortam_ozeti()}\n"
+            "- dosya_yaz: dosyanın TAM ve çalışır içeriğini yaz ('...', 'geri kalan kod' yer tutucusu YASAK).\n"
+            "- Dosyalar birbiriyle tutarlı olsun (qml/resource yolları, hedef adları, include'lar).\n"
+            "- sudo/paket kurulumu YAPMA; eksik paketi çalışmayı bırakmadan sonucta bildir.\n"
+            "- GUI/etkileşimli programı çalıştırma; derleme/sözdizimi denetimi yap.\n"
+            "- klasor_olustur'a ASLA 'klasor', 'folder', 'proje_yaz', 'duzenle' yazma; konuya uygun ad (pixel_art_64).\n- İstek 64x64 pixel art / çizim / karakter ise GERÇEK kod yaz (PIL Image.new/putpixel veya numpy). Sadece print/emoji YASAK. PyQt/PySide YASAK. Mutlaka: python3 -m venv .venv; .venv/bin/pip install pillow; .venv/bin/python ile calistir; PNG olusana kadar bitirme.\n"
+            "- Hedef dosya zaten varsa ve küçük değişiklik gerekiyorsa metin_degistir kullan.\n"
+        )
+    if arastirma:
+        p.append("ARAŞTIRMA: yalnızca web_ara, web_getir, hatirla, ogren, belge_oku. pdf_olustur ve tarayici_* YASAK.\n")
+    if pdf_final:
+        p.append("PDF ADIMI: pdf_olustur bir kez; içerik önceki özetlerden, konuya kilitli.\n")
+    p.append("- Aynı çağrıyı tekrarlama. İş bitince kısa Türkçe özet yaz.\n")
+    return "\n".join(p)
+
+
+def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = None, kok: str | None = None) -> tuple[str, bool]:
+    """Tek bir plan adımını uygular. Döner: (özet, başarılı_mı)."""
+    aciklama = adim.get("aciklama") or ""
+    pdf_final = _pdf_adimi_mi(aciklama)
+    arastirma = _arastirma_adimi_mi(aciklama)
+    form_ok = _form_adimi_mi(aciklama)
+    kod = _kod_adimi_mi(aciklama)
+    if any(k in aciklama.lower() for k in ("dosya_yaz", "klasor_olustur", "cargo", ".qml", "uygulama oluştur",
+                                           "uygulama olustur", "backend", "frontend", "iskelet", "kodla")):
+        pdf_final = False
+        yasak_pdf_adim = True
+    else:
+        yasak_pdf_adim = False
+    zorunlu_arac = kod and not arastirma
+
+    sistem = {"role": "system", "content": _sistem_prompt(spec, kok, kod, arastirma, pdf_final)}
+    context = "\n".join(onceki_sonuclar[-8:])
+    user_content = f"Adım:\n{aciklama}\n"
+    if context:
+        user_content += f"\nÖnceki adımların sonuçları:\n{context}"
+    if kod and kok:
+        d = dizin_ozeti(kok, 25)
+        if d:
+            user_content += f"\n\nProjede şu an var olan dosyalar:\n{d}"
+    elif not arastirma:
+        po = proje_ozeti_metni(limit=6, maks_karakter=600)
+        if po:
+            user_content += f"\n\nProje:\n{po}"
+    if not kod and not arastirma:
+        hafiza = hafiza_baglami(aciklama, session_mgr.current_session_id, session_mgr.pencere_baslangic_zamani())
+        if hafiza:
+            user_content += f"\n\nHafıza:\n{hafiza[:800]}"
+
+    mesajlar = [sistem, {"role": "user", "content": user_content}]
+    ekstra = ("web",) if (spec or {}).get("internet_arama", "yok") != "yok" else ()
+    secili_araclar = araclari_sec(aciklama, TOOLS, GRUP_HARITASI, ekstra_gruplar=ekstra)
+
+    def _filtre(semalar):
+        out = []
+        for s in semalar:
+            ad = s.get("function", {}).get("name") or ""
+            if (arastirma or yasak_pdf_adim) and ad == "pdf_olustur":
+                continue
+            if ad.startswith("tarayici_") and (arastirma or not form_ok or pdf_final):
+                continue
+            out.append(s)
+        return out
+
+    secili_araclar = _filtre(secili_araclar)
+    if pdf_final:
+        pdf_sema = next((s for s in TOOLS if s.get("function", {}).get("name") == "pdf_olustur"), None)
+        if pdf_sema and pdf_sema not in secili_araclar:
+            secili_araclar = list(secili_araclar) + [pdf_sema]
+
+    yasak = set()
+    if arastirma or yasak_pdf_adim:
+        yasak.add("pdf_olustur")
+    if arastirma or not form_ok:
+        yasak |= {n for n in TOOL_MAP if n.startswith("tarayici_")}
+
+    cagri_sayaci: dict[str, int] = {}
+    son_sonuclar: list[str] = []
+    arac_sayisi = basarili_arac = 0
+    pdf_cagrildi = False
+    cozulmemis: dict[str, dict] = {}
+    ayni_hata: dict[str, int] = {}
+    uyari_sayisi = 0
+
+    def ozet_uret(metin: str) -> str:
+        parca = son_sonuclar[-4:]
+        return (" | ".join(parca) if parca else (metin.strip() or "Adım tamamlandı."))[:700]
+
+    for _tur in range(cfg.MAX_EXECUTOR_ADIM):
+        try:
+            msg = ollama_chat(cfg.EXECUTOR_MODEL, mesajlar, tools=secili_araclar, temperature=0.08)
+        except Exception as e:
+            return f"LLM hatası ({cfg.EXECUTOR_MODEL}): {e}", False
+        if getattr(cfg, "DEBUG", False):
+            print(thinking_log(msg)[:900])
+
+        content = msg.get("content") or ""
+        api_calls = msg.get("tool_calls") or []
+        tool_calls = api_calls or metinden_tool_yakala(content)
+        asistan = {"role": "assistant", "content": content}
+        if api_calls:
+            asistan["tool_calls"] = api_calls
+        mesajlar.append(asistan)
+
+        if not tool_calls:
+            if arac_cagrisi_gibi_mi(content) and uyari_sayisi < 2:
+                uyari_sayisi += 1
+                mesajlar.append({"role": "user", "content": "Araç çağrın geçerli JSON değildi/ayrıştırılamadı (çıktı kesilmiş olabilir). "
+                                 'Tek bir çağrıyı şu biçimde yeniden gönder: {"name": "...", "arguments": {...}}. Kod uzunsa dosyayı parçala.'})
+                continue
+            if zorunlu_arac and arac_sayisi == 0:
+                if uyari_sayisi < 2:
+                    uyari_sayisi += 1
+                    mesajlar.append({"role": "user", "content": "Bu adım bir ARAÇ ÇAĞRISI gerektirir (dosya_yaz / klasor_olustur / komut_calistir). "
+                                     "Açıklama yazma; adımı şimdi aracı çağırarak uygula."})
+                    continue
+                return "Model araç çağırmadı; adım uygulanamadı: " + (content.strip()[:200] or "boş yanıt"), False
+            if _RED_RE.search(content) and basarili_arac == 0:
+                return "Model adımı reddetti/yetersiz bilgi dedi: " + content.strip()[:200], False
+            if pdf_final and not pdf_cagrildi and "pdf_olustur" in TOOL_MAP:
+                parcalar = [s for s in onceki_sonuclar[-15:] if s and len(s) > 40] + [s for s in son_sonuclar if len(s) > 40]
+                if content and len(content) > 80:
+                    parcalar.append(content)
+                icerik = "\n\n".join(parcalar)[:16000]
+                if len(icerik) < 300:
+                    icerik = (context or content)[:8000]
+                try:
+                    m = re.search(r"'([^']+)'", aciklama)
+                    sonuc = TOOL_MAP["pdf_olustur"](dosya_yolu="kitap.pdf", baslik=(m.group(1)[:80] if m else "El Kitabı"),
+                                                    icerik=icerik, yazar="Super Agent")
+                    return f"PDF oluşturuldu.\n{sonuc}", True
+                except Exception as e:
+                    content += f"\nPDF hata: {e}"
+            if zorunlu_arac and basarili_arac == 0 and not cozulmemis:
+                return "Hiçbir araç başarıyla çalışmadı: " + ozet_uret(content), False
+            if cozulmemis:
+                return ozet_uret(content) + " | Hatalar: " + "; ".join(h["ad"] + ": " + h["sonuc"][:80] for h in list(cozulmemis.values())[-3:]), False
+            return ozet_uret(content), True
+
+        gercek, tekrar_var = [], False
+        for call in tool_calls:
+            fn = call.get("function", {})
+            ad = fn.get("name") or ""
+            if ad in yasak:
+                continue
+            args = fn.get("arguments") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except Exception:
+                    args = {}
+            if not isinstance(args, dict):
+                args = {}
+            args, atilan = _arac_args_normalle_ayrintili(ad, args)
+            # Yalnizca yol TEK segment ve faz/jenerik ad ise rewrite (mutlak /tmp/... dokunma)
+            if ad == "klasor_olustur":
+                raw = str(args.get("klasor_yolu") or "").strip()
+                from pathlib import Path as _P
+                parts = [p for p in _P(raw).parts if p not in ("/", "\\")]
+                # tek segmentli relatif isim
+                if len(parts) == 1:
+                    ky = parts[0].lower().replace("-", "_")
+                    if ky in {
+                        "proje_yaz", "duzenle", "arastirma", "test_ve_debug", "dokumantasyon_pdf",
+                        "proje", "project", "src", "new", "yeni", "klasor", "folder",
+                    }:
+                        try:
+                            from .anlayici import guvenli_proje_adi
+                            # aciklama faz metni olabilir; guvenli_proje_adi konu arar
+                            args["klasor_yolu"] = guvenli_proje_adi(aciklama)
+                        except Exception:
+                            args["klasor_yolu"] = "app"
+            imza = _cagri_imza(ad, args)
+            cagri_sayaci[imza] = cagri_sayaci.get(imza, 0) + 1
+            if cagri_sayaci[imza] >= 3:
+                tekrar_var = True
+            gercek.append((ad, args, atilan))
+
+        if not gercek:
+            return (content.strip() or "Adım tamam (yasak araçlar atlandı)."), basarili_arac > 0 or not zorunlu_arac
+
+        for ad, args, atilan in gercek:
+            if ad == "web_ara":
+                try:
+                    args["adet"] = max(1, min(int(args.get("adet", 5)), 8))
+                except Exception:
+                    args["adet"] = 5
+            if ad == "web_getir" and not str(args.get("url") or "").startswith("http"):
+                ad, args = "web_ara", {"sorgu": str(args.get("url") or aciklama[:80]), "adet": 5}
+            if ad == "komut_calistir":
+                cmd = str(args.get("komut") or "")
+                # pip install -> proje .venv
+                if re.search(r"\b(pip3?|python3? -m pip)\s+install\b", cmd) and ".venv" not in cmd:
+                    args["komut"] = (
+                        "python3 -m venv .venv 2>/dev/null || true; "
+                        ".venv/bin/pip install -q --upgrade pip; "
+                        + re.sub(r"\b(pip3?|python3? -m pip)\b", ".venv/bin/pip", cmd, count=1)
+                    )
+                # python script calistirma: venv varsa onu kullan
+                elif re.match(r"^python3?\s+", cmd.strip()) and ".venv" not in cmd and " -m venv" not in cmd:
+                    rest = cmd.strip().split(None, 1)
+                    script = rest[1] if len(rest) > 1 else ""
+                    args["komut"] = (
+                        f'if [ -x .venv/bin/python ]; then .venv/bin/python {script}; '
+                        f'else {cmd}; fi'
+                    )
+            if ad == "pdf_olustur":
+                mevcut = str(args.get("icerik") or "")
+                if len(mevcut) < 1000:
+                    ekstra_p = [s for s in onceki_sonuclar[-15:] if s and len(s) > 50] + son_sonuclar
+                    args["icerik"] = (mevcut + "\n\n" + "\n\n".join(ekstra_p)).strip()[:16000]
+                args.setdefault("dosya_yolu", "kitap.pdf")
+                args.setdefault("baslik", "El Kitabı")
+                pdf_cagrildi = True
+
+            print(f"    → {ad}({ {k: (str(v)[:70] + '…' if len(str(v)) > 70 else v) for k, v in args.items()} })")
+            fonksiyon = TOOL_MAP.get(ad)
+            t_bas = time.time()
+            if fonksiyon:
+                try:
+                    sonuc = fonksiyon(**args)
+                except TypeError as e:
+                    sonuc = json.dumps({"hata": f"Argüman hatası: {e}", "verilen": list(args.keys())}, ensure_ascii=False)
+                except Exception as e:
+                    sonuc = json.dumps({"hata": str(e)}, ensure_ascii=False)
+            else:
+                yakin = difflib.get_close_matches(ad, list(TOOL_MAP), n=3, cutoff=0.5)
+                sonuc = json.dumps({"hata": f"Bilinmeyen araç: {ad}", "yakin_araclar": yakin,
+                                    "ipucu": "Yalnızca verilen araçları kullan."}, ensure_ascii=False)
+            if atilan:
+                try:
+                    d = json.loads(sonuc)
+                    if isinstance(d, dict):
+                        d["uyari_atilan_parametreler"] = atilan
+                        sonuc = json.dumps(d, ensure_ascii=False)
+                except Exception:
+                    pass
+
+            try:
+                d = json.loads(str(sonuc))
+                if isinstance(d, dict) and d.get("hata"):
+                    hi = f"{ad}:{str(d['hata'])[:120]}"
+                    ayni_hata[hi] = ayni_hata.get(hi, 0) + 1
+                    if ayni_hata[hi] >= 2:
+                        d["uyari"] = "Aynı hata tekrarlandı. Farklı argüman veya farklı araç dene."
+                        sonuc = json.dumps(d, ensure_ascii=False)
+            except Exception:
+                pass
+
+            anahtar = _hedef_anahtar(ad, args)
+            if _arac_basarili(sonuc):
+                basarili_arac += 1
+                if ad == "komut_calistir":
+                    cozulmemis = {k: v for k, v in cozulmemis.items() if v["ad"] != "komut_calistir"}
+                else:
+                    cozulmemis.pop(anahtar, None)
+            else:
+                cozulmemis[anahtar] = {"ad": ad, "sonuc": str(sonuc)[:300]}
+
+            arac_sonucu_ogren(str(ad), args, str(sonuc), time.time() - t_bas, session_mgr.current_session_id)
+            sonuc_metin = str(sonuc)
+            if len(sonuc_metin) > cfg.TOOL_SONUC_MAKS:
+                sonuc_metin = sonuc_metin[:cfg.TOOL_SONUC_MAKS] + "\n…[kısaltıldı]"
+            mesajlar.append({"role": "tool", "content": sonuc_metin, "tool_name": ad})
+            son_sonuclar.append(_yapilandirilmis_ozet(ad, sonuc_metin))
+            arac_sayisi += 1
+
+        if tekrar_var or arac_sayisi >= 12:
+            return ozet_uret("") + (" | Çözülmemiş hatalar var." if cozulmemis else ""), (not cozulmemis and basarili_arac > 0)
+
+    return f"Maksimum adım. {ozet_uret('')}", (not cozulmemis and basarili_arac > 0)

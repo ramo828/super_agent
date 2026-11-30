@@ -1,0 +1,10 @@
+{
+  "ad": "basit_api_saat",
+  "yol": "/home/ramo828/Downloads/super_agent_v2/basit_api_saat",
+  "yigin": [
+    "python",
+    "fastapi"
+  ],
+  "istek": "merhaba. Bana fastapi kullanarak basit api yaz. Api saat gostersin sadece",
+  "zaman": "2026-11-30T12:19:27"
+}

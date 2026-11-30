@@ -1,0 +1,316 @@
+"""Çekirdek araçlar: dosya/klasör/komut. Tüm yol ve komut denetimleri guvenlik.py üzerinden geçer.
+
+2.9.0:
+- komut_calistir: sudo/GUI/etkileşimli kilitlenme yok (stdin kapalı, süreç grubu öldürülür, pipefail),
+  bölünmüş-komut güvenlik denetimi, çıktının başı+sonu korunur (derleyici hatası genelde sondadır)
+- dosya_yaz: araç çağrısı JSON'u / "...geri kalan kod" yer tutucusu içeren içerik reddedilir
+- dosya_oku/dosya_ara/mevcut_dosyalari_listele/klasor_olustur: aynı yol güvenliği (yalnızca okuma/yazma ayrımıyla)
+"""
+import json
+import os
+import re
+import signal
+import subprocess
+from pathlib import Path
+
+from . import config
+from .guvenlik import komut_tehlikeli_mi, yol_guvenli
+from .memory import dosya_hafizasina_yaz
+
+GURULTU_DIZINLERI = {".git", "node_modules", "target", "__pycache__", ".venv", "venv", "build", "dist", ".cache"}
+
+_YER_TUTUCU_RE = re.compile(
+    r"(?im)^\s*(?://|#|/\*|--|<!--)[^\n]*?(?:\.\.\.|…)\s*(?:rest|remaining|existing|kalan|devam|aynı|same|diğer)"
+    r"|^\s*(?://|#|/\*|<!--)\s*(?:\.\.\.|…)\s*$"
+    r"|^\s*(?://|#|/\*|<!--)\s*(?:rest of (?:the )?(?:code|file)|remaining code|existing code|önceki gibi|kodun geri kalanı)"
+)
+
+
+def _json(d: dict) -> str:
+    return json.dumps(d, ensure_ascii=False)
+
+
+def mevcut_dosyalari_listele(klasor: str = ".", recursive: bool = False) -> str:
+    try:
+        hedef = yol_guvenli(klasor)
+    except PermissionError as e:
+        return _json({"hata": str(e)})
+    if not hedef.exists():
+        return _json({"hata": f"Klasör bulunamadı: {hedef}"})
+    ogeler = []
+    if recursive:
+        for root, dirs, files in os.walk(hedef):
+            dirs[:] = sorted(d for d in dirs if d not in GURULTU_DIZINLERI)
+            for d in dirs:
+                ogeler.append({"yol": str((Path(root) / d).relative_to(hedef)), "tip": "klasör", "boyut": None})
+            for f in sorted(files):
+                p = Path(root) / f
+                try:
+                    boyut = p.stat().st_size
+                except OSError:
+                    boyut = None
+                ogeler.append({"yol": str(p.relative_to(hedef)), "tip": "dosya", "boyut": boyut})
+    else:
+        for p in sorted(hedef.iterdir()):
+            ogeler.append({"ad": p.name, "tip": "klasör" if p.is_dir() else "dosya",
+                           "boyut": p.stat().st_size if p.is_file() else None})
+    return json.dumps({"klasor": str(hedef), "adet": len(ogeler), "ogeler": ogeler[:120]}, ensure_ascii=False, indent=2)
+
+
+def dosya_oku(dosya_yolu: str, satir_baslangic: int = 1, satir_sayisi: int = 0) -> str:
+    try:
+        yol = yol_guvenli(dosya_yolu)
+    except PermissionError as e:
+        return _json({"hata": str(e)})
+    if not yol.exists() or not yol.is_file():
+        return _json({"hata": f"Dosya bulunamadı: {yol}"})
+    try:
+        with open(yol, "r", encoding="utf-8", errors="replace") as f:
+            satirlar = f.readlines()
+        dosya_hafizasina_yaz(yol, "okundu", "".join(satirlar))
+        if satir_sayisi <= 0:
+            return _json({"dosya": str(yol), "toplam_satir": len(satirlar), "okunan": "tamamı", "icerik": "".join(satirlar)})
+        bas = max(0, satir_baslangic - 1)
+        return _json({
+            "dosya": str(yol),
+            "toplam_satir": len(satirlar),
+            "okunan_aralik": f"{bas + 1}-{min(bas + satir_sayisi, len(satirlar))}",
+            "icerik": "".join(satirlar[bas:bas + satir_sayisi]),
+        })
+    except Exception as e:
+        return _json({"hata": str(e)})
+
+
+_IKILI_UZANTI = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf", ".zip", ".gz", ".tar",
+    ".7z", ".rar", ".exe", ".dll", ".so", ".dylib", ".o", ".a", ".pyc", ".pyo", ".class",
+    ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".wav", ".avi", ".mkv", ".bin", ".dat",
+}
+_TOOL_ADLARI = {
+    "klasor_olustur", "dosya_yaz", "dosya_oku", "dosya_sil", "dosya_ara", "metin_degistir",
+    "komut_calistir", "web_ara", "web_getir", "mevcut_dosyalari_listele", "kod_ara", "proje_yaz",
+}
+
+
+_IKILI_UZANTI = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf", ".zip", ".gz", ".tar",
+    ".7z", ".rar", ".exe", ".dll", ".so", ".dylib", ".o", ".a", ".pyc", ".pyo", ".class",
+    ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".wav", ".avi", ".mkv", ".bin", ".dat",
+}
+_TOOL_ADLARI = {
+    "klasor_olustur", "dosya_yaz", "dosya_oku", "dosya_sil", "dosya_ara", "metin_degistir",
+    "komut_calistir", "web_ara", "web_getir", "mevcut_dosyalari_listele", "kod_ara", "proje_yaz",
+}
+
+
+def dosya_yaz(dosya_yolu: str, icerik: str, ekle: bool = False) -> str:
+    if not dosya_yolu or not str(dosya_yolu).strip():
+        return _json({"hata": "dosya_yolu boş olamaz"})
+    if icerik is None:
+        return _json({"hata": "icerik verilmedi"})
+    if not isinstance(icerik, str):
+        icerik = str(icerik)
+    # Literal tool adi dosya yolu olamaz
+    stem = Path(str(dosya_yolu).strip()).name.lower()
+    if stem in _TOOL_ADLARI or Path(stem).stem in _TOOL_ADLARI:
+        return _json({"hata": f"'{dosya_yolu}' literal araç adı; gerçek proje dosya adı kullan (örn. main.py, draw_heart.py)."})
+    # Ikili uzantiya metin yazma YASAK
+    suf = Path(str(dosya_yolu)).suffix.lower()
+    if suf in _IKILI_UZANTI:
+        return _json({
+            "hata": f"'{suf}' ikili dosyaya dosya_yaz ile metin yazılamaz. "
+                    f"PNG/JPG için Python+Pillow (veya zlib/struct) betiği yazıp komut_calistir ile üret; "
+                    f"sonra imza/boyut doğrula.",
+            "basarili": False,
+            "ikili_koruma": True,
+        })
+    
+    low_path = str(dosya_yolu).lower().replace("\\", "/")
+    low_ic = (icerik or "").lower()
+    pixel_ctx = any(k in low_path for k in ("pixel", "kedi", "cat", "heart", "ayi", "bear", "sprite"))
+    if pixel_ctx and ("pyqt" in low_ic or "pyside" in low_ic):
+        return _json({
+            "hata": "Pixel art projesinde PyQt/PySide yasak. Pillow ile PNG uret. "
+                    "python3 -m venv .venv && .venv/bin/pip install pillow && .venv/bin/python main.py",
+            "basarili": False,
+            "yanlis_yigin": "pyqt",
+        })
+
+    st = icerik.lstrip()
+    if st.startswith('{"name"') and '"arguments"' in st[:400]:
+        return _json({"hata": "icerik bir araç çağrısı JSON'u gibi görünüyor; dosyanın GERÇEK içeriğini ver."})
+    if len(icerik) > 80 and _YER_TUTUCU_RE.search(icerik):
+        return _json({"hata": "icerik yer tutucu içeriyor ('...geri kalan kod' vb.). Dosyanın TAMAMINI yaz."})
+    try:
+        yol = yol_guvenli(dosya_yolu, yazma=True)
+        yol.parent.mkdir(parents=True, exist_ok=True)
+        with open(yol, "a" if ekle else "w", encoding="utf-8") as f:
+            f.write(icerik)
+        if not yol.is_file():
+            return _json({"hata": f"Dosya yazıldı sanıldı ama diskte yok: {yol}"})
+        dosya_hafizasina_yaz(yol, "eklendi" if ekle else "yazıldı", None if ekle else icerik)
+        sonuc = {"basarili": True, "dosya": str(yol), "mod": "eklendi" if ekle else "yazıldı",
+                 "boyut": len(icerik), "dogrulandi": True}
+        if yol.suffix in (".cpp", ".h", ".hpp", ".c", ".qml", ".js", ".rs", ".go", ".java", ".kt", ".dart")                 and icerik.count("{") != icerik.count("}"):
+            sonuc["uyari"] = f"süslü parantez dengesiz ({icerik.count('{')} açık / {icerik.count('}')} kapalı); içerik yarım kalmış olabilir"
+        # Python syntax gate
+        if yol.suffix == ".py":
+            import py_compile
+            try:
+                py_compile.compile(str(yol), doraise=True)
+                sonuc["py_compile"] = "ok"
+            except py_compile.PyCompileError as e:
+                sonuc["basarili"] = False
+                sonuc["dogrulandi"] = False
+                sonuc["hata"] = f"py_compile başarısız: {e}"
+                sonuc["py_compile"] = "fail"
+        return _json(sonuc)
+    except PermissionError as e:
+        return _json({"hata": str(e)})
+    except Exception as e:
+        return _json({"hata": str(e)})
+
+
+def klasor_olustur(klasor_yolu: str) -> str:
+    """Bir veya birden fazla klasör oluşturur (virgül/noktalı virgül/satır ayrılmış) ve her birini doğrular.
+    Göreli yollar PROJECT_ROOT'a bağlanır."""
+    if not klasor_yolu or not str(klasor_yolu).strip():
+        return _json({"hata": "klasor_yolu boş olamaz"})
+    parcalar = [p.strip() for p in re.split(r"[,;\n]+", str(klasor_yolu).strip()) if p.strip()]
+    if not parcalar:
+        return _json({"hata": "Geçerli klasör yolu bulunamadı"})
+    yasak = {
+        "klasor", "klasör", "folder", "dir", "directory", "klasörü", "klasoru",
+        "proje_yaz", "duzenle", "arastirma", "test_ve_debug", "dokumantasyon_pdf", "proje",
+        # literal tool adlari asla klasor/dosya adi olamaz
+        "klasor_olustur", "dosya_yaz", "dosya_oku", "dosya_sil", "dosya_ara", "metin_degistir",
+        "komut_calistir", "web_ara", "web_getir", "mevcut_dosyalari_listele", "kod_ara",
+    }
+    sonuclar, hatalar = [], []
+    for parca in parcalar:
+        if parca.lower() in yasak:
+            hatalar.append(f"Geçersiz klasör adı: '{parca}'. Gerçek proje/klasör adını kullan.")
+            continue
+        try:
+            yol = yol_guvenli(parca, yazma=True)
+            yol.mkdir(parents=True, exist_ok=True)
+        except PermissionError as e:
+            hatalar.append(str(e))
+            continue
+        except Exception as e:
+            hatalar.append(f"{parca}: oluşturulamadı ({e})")
+            continue
+        if not yol.is_dir():
+            hatalar.append(f"{yol}: oluşturuldu sanıldı ama diskte yok")
+            continue
+        sonuclar.append(str(yol))
+    if not sonuclar and hatalar:
+        return _json({"hata": "; ".join(hatalar), "basarili": False})
+    return _json({
+        "basarili": True,
+        "klasorler": sonuclar,
+        "klasor": sonuclar[0] if len(sonuclar) == 1 else sonuclar,
+        "dogrulandi": True,
+        "cwd": str(config.PROJECT_ROOT),
+        "hatalar": hatalar or None,
+    })
+
+
+def _kirp(metin: str, n: int) -> str:
+    """Uzun çıktıda başı ve SONU korur (derleyici/test hatası genelde sondadır)."""
+    if len(metin) <= n:
+        return metin
+    bas = n // 3
+    return metin[:bas] + f"\n…[{len(metin) - n} karakter atlandı]…\n" + metin[-(n - bas):]
+
+
+def komut_calistir(komut: str, zaman_asimi: int = 0) -> str:
+    """Kabuk komutu çalıştırır. sudo/paket kurulumu/GUI-etkileşimli programlar için KULLANMA."""
+    neden = komut_tehlikeli_mi(komut or "")
+    if neden:
+        return _json({"hata": f"Bu komut güvenlik nedeniyle engellendi: {neden}", "engellendi": True})
+    try:
+        zaman_asimi = int(zaman_asimi or config.KOMUT_ZAMAN_ASIMI)
+    except (TypeError, ValueError):
+        zaman_asimi = config.KOMUT_ZAMAN_ASIMI
+    zaman_asimi = max(1, min(zaman_asimi, 900))
+    env = os.environ.copy()
+    env.update({"DEBIAN_FRONTEND": "noninteractive", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat", "TERM": "dumb"})
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            ["/bin/bash", "-o", "pipefail", "-c", komut],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=str(config.PROJECT_ROOT), env=env, start_new_session=True,
+        )
+        try:
+            out, err = proc.communicate(timeout=zaman_asimi)
+            return _json({"komut": komut, "cikis_kodu": proc.returncode,
+                          "stdout": _kirp(out or "", 6000), "stderr": _kirp(err or "", 3000)})
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                proc.kill()
+            out, err = proc.communicate()
+            return _json({"komut": komut, "cikis_kodu": 124, "zaman_asimi": True,
+                          "stdout": _kirp(out or "", 3000), "stderr": _kirp(err or "", 1500),
+                          "ipucu": f"{zaman_asimi}sn içinde bitmedi (GUI/etkileşimli/sonsuz döngü olabilir). "
+                                   "Uygulamayı çalıştırma; derleyip doğrula."})
+    except Exception as e:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+        return _json({"hata": str(e)})
+
+
+def dosya_ara(klasor: str = ".", desen: str = "*") -> str:
+    try:
+        hedef = yol_guvenli(klasor)
+    except PermissionError as e:
+        return _json({"hata": str(e)})
+    if not hedef.exists():
+        return _json({"hata": "Klasör bulunamadı"})
+    bulunan = []
+    for root, dirs, files in os.walk(hedef):
+        dirs[:] = [d for d in dirs if d not in GURULTU_DIZINLERI]
+        for f in files:
+            p = Path(root) / f
+            if p.match(desen) or Path(f).match(desen):
+                bulunan.append(str(p.relative_to(hedef)))
+                if len(bulunan) >= 60:
+                    return _json({"klasor": str(hedef), "desen": desen, "bulunanlar": bulunan})
+    return _json({"klasor": str(hedef), "desen": desen, "bulunanlar": bulunan})
+
+
+TOOL_MAP = {
+    "mevcut_dosyalari_listele": mevcut_dosyalari_listele,
+    "dosya_oku": dosya_oku,
+    "dosya_yaz": dosya_yaz,
+    "klasor_olustur": klasor_olustur,
+    "komut_calistir": komut_calistir,
+    "dosya_ara": dosya_ara,
+}
+
+TOOLS = [
+    {"type": "function", "function": {"name": "mevcut_dosyalari_listele", "description": "Klasör listeler. recursive=true ile alt klasörler dahil.", "parameters": {"type": "object", "properties": {"klasor": {"type": "string"}, "recursive": {"type": "boolean"}}, "required": []}}},
+    {"type": "function", "function": {"name": "dosya_oku", "description": "Dosya okur. satir_sayisi=0 ile tamamını okur.", "parameters": {"type": "object", "properties": {"dosya_yolu": {"type": "string"}, "satir_baslangic": {"type": "integer"}, "satir_sayisi": {"type": "integer"}}, "required": ["dosya_yolu"]}}},
+    {"type": "function", "function": {"name": "dosya_yaz", "description": "Dosyaya TAM içeriği yazar (yer tutucu/'geri kalan kod' yazma). Klasör yoksa oluşturur.", "parameters": {"type": "object", "properties": {"dosya_yolu": {"type": "string"}, "icerik": {"type": "string"}, "ekle": {"type": "boolean"}}, "required": ["dosya_yolu", "icerik"]}}},
+    {"type": "function", "function": {"name": "klasor_olustur", "description": "Bir veya birden fazla klasör oluşturur (virgülle ayrılmış). Her yolu doğrular. Göreli yollar çalışma dizinine bağlanır. Literal 'klasor' reddedilir.", "parameters": {"type": "object", "properties": {"klasor_yolu": {"type": "string", "description": "Gerçek klasör yolu veya virgülle ayrılmış yollar (ör: 'proje, proje/src')."}}, "required": ["klasor_yolu"]}}},
+    {"type": "function", "function": {"name": "komut_calistir", "description": "Kabuk komutu çalıştırır (derleme, test, grep, sed, find...). sudo/paket kurulumu YOK; GUI veya etkileşimli program çalıştırma (zaman aşımına uğrar). Eksik paketi kurma, kullanıcıya bildir.", "parameters": {"type": "object", "properties": {"komut": {"type": "string"}, "zaman_asimi": {"type": "integer"}}, "required": ["komut"]}}},
+    {"type": "function", "function": {"name": "dosya_ara", "description": "Dosya adı arar (glob deseni).", "parameters": {"type": "object", "properties": {"klasor": {"type": "string"}, "desen": {"type": "string"}}, "required": ["desen"]}}},
+]
+
+
+# --- Genişletilebilir araç sistemi: yeni araçlar registry üzerinden otomatik eklenir ---
+from .registry import ARACLAR, CEKIRDEK, eklentileri_yukle  # noqa: E402
+
+eklentileri_yukle()
+GRUP_HARITASI = {ad: "cekirdek" for ad in CEKIRDEK}
+for _ad, _k in ARACLAR.items():
+    if _ad not in TOOL_MAP:
+        TOOL_MAP[_ad] = _k["fn"]
+        TOOLS.append(_k["schema"])
+        GRUP_HARITASI[_ad] = _k["grup"]

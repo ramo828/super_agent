@@ -1,0 +1,23 @@
+{
+  "son_guncelleme": "2026-11-30T12:36:18",
+  "dosyalar": {
+    "basit_api_saat/main.py": {
+      "ozet": "[py, 12 satır] fonksiyonlar: get_time",
+      "son_islem": "okundu",
+      "son_guncelleme": "2026-11-30T12:36:18",
+      "boyut": 267,
+      "yazma_sayisi": 4,
+      "son_degisiklik": "2026-11-30T12:29:31",
+      "okuma_sayisi": 3
+    },
+    "basit_api_saat/.venv/bin/activate": {
+      "ozet": "[metin, 78 satır] !/usr/bin/env bash",
+      "son_islem": "okundu",
+      "son_guncelleme": "2026-11-30T12:35:30",
+      "boyut": 2267,
+      "okuma_sayisi": 2,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-11-30T12:35:26"
+    }
+  }
+}
