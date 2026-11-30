@@ -1,0 +1,8 @@
+[
+  {"ad": "qwen2.5:7b", "saglayici": "ollama", "seviye": 0, "ctx": 8192, "arac_destegi": true,
+   "diller": ["tr", "en"], "guclu_yonler": ["plan", "ozet", "json", "denetim"], "vram_gb": 5, "maliyet": 0, "olculen": {}},
+  {"ad": "qwen2.5-coder:7b", "saglayici": "ollama", "seviye": 0, "ctx": 8192, "arac_destegi": true,
+   "diller": ["tr", "en"], "guclu_yonler": ["kod"], "vram_gb": 5, "maliyet": 0, "olculen": {}},
+  {"ad": "llama3.1:8b", "saglayici": "ollama", "seviye": 0, "ctx": 8192, "arac_destegi": true,
+   "diller": ["en"], "guclu_yonler": ["uzun_yazim", "ozet"], "vram_gb": 6, "maliyet": 0, "olculen": {}}
+]

@@ -223,6 +223,28 @@ def super_agent(kullanici_istegi: str) -> str:
     print(f"{C.DIM}    plan={cfg.PLANNER_MODEL} exec={cfg.EXECUTOR_MODEL} "
           f"vram={model_secici.VRAM_LIMIT_GB}G eskalasyon={'acik' if model_secici.ESKALASYON_IZIN else 'kapali'}{C.R}")
 
+    # --- 2.13: brief → orkestratör (kitap/rapor/veri/otomasyon) ---
+    try:
+        from .orkestrator import orkestre_et
+        from .brief import brief_cikar
+        br = brief_cikar(kullanici_istegi)
+        if br.get("gorev_turu") in ("kitap", "rapor", "veri_cikarimi", "otomasyon"):
+            print(f"{C.DIM}    brief={br.get('gorev_turu')} teslim={br.get('teslim')} arastirma={br.get('arastirma')}{C.R}")
+            sonuc = orkestre_et(kullanici_istegi)
+            if not sonuc.get("eski_faz"):
+                msg = (
+                    f"Run {sonuc.get('run_id')}: basarili={sonuc.get('basarili')}\n"
+                    f"kök={sonuc.get('root')}\n"
+                    f"özet={sonuc.get('ozet')}\n"
+                    f"çıktılar={sonuc.get('ciktilar')}\n"
+                    f"manuscript={sonuc.get('manuscript')}"
+                )
+                session_mgr.add_turn("assistant", msg, {"basarili": bool(sonuc.get("basarili")), "run_id": sonuc.get("run_id")})
+                session_mgr.save()
+                return msg
+    except Exception as e:
+        print(f"{C.DIM}    orkestratör atlandı: {e}{C.R}")
+
     spec = anlayici.gorev_coz(kullanici_istegi, onceki_baglam, proje_ozeti_metni())
     if spec.get("sohbet"):
         yanit = _sohbet_yaniti(kullanici_istegi)
@@ -369,6 +391,7 @@ def main():
 ╚══════════════════════════════════════════╝{C.R}
 {C.DIM}/gecmis /yeni /hafiza /durum /model /proje /temizle /oku /tara /ogren
 Dinamik zincir: arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_pdf | sistem_gorevi
+/devam <run_id>  ·  python -m super_agent --resume <run_id>
 Çıkış: çık | q{C.R}
 """)
     sid = session_mgr.devam_et_veya_olustur("Yeni Görev")
@@ -389,6 +412,35 @@ Dinamik zincir: arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_
             if komut == "/gecmis":
                 gecmisi_goster()
                 continue
+            if komut.startswith("/devam"):
+                par = raw.split(maxsplit=1)
+                rid = par[1].strip() if len(par) > 1 else ""
+                if not rid:
+                    from .run_store import aktif_runlari_listele
+                    print(aktif_runlari_listele() or "run yok")
+                else:
+                    from .run_store import RunStore
+                    from .graph import graph_yurut, hazir_dugumler
+                    rs = RunStore(rid)
+                    g = rs.graph_oku()
+                    if not g:
+                        print(f"graph yok: {rid}")
+                    else:
+                        print(rs.ozet())
+                        # done olanları atla — durum zaten graph'ta
+                        def _noop(d):
+                            if d.get("durum") == "done":
+                                return True, {}
+                            return True, {"atlandi": True, "bilgi": "resume noop isleyici"}
+                        # yalnızca bekleyenleri işaretle
+                        for d in g.get("dugumler") or []:
+                            if d.get("durum") == "done":
+                                continue
+                            if d.get("durum") not in ("bloke",):
+                                d["durum"] = "bekliyor"
+                        rs.graph_yaz(g)
+                        print("Resume: kalan düğümler bekliyor olarak işaretlendi.", rs.ozet())
+                continue
             if komut.split()[0] in ("/hafiza", "/durum", "/benchmark", "/zeka", "/ogren", "/oku", "/tara", "/model", "/proje", "/temizle"):
                 komut_isle(raw)
                 continue
@@ -408,5 +460,19 @@ Dinamik zincir: arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_
     print(f"{C.DIM}Kayıt edildi.{C.R}")
 
 
-if __name__ == "__main__":
+def _cli_argv():
+    import sys
+    if len(sys.argv) >= 3 and sys.argv[1] == "--resume":
+        from .orkestrator import kitabi_calistir
+        from .run_store import RunStore
+        rid = sys.argv[2]
+        print(f"[*] Resume {rid}")
+        print(RunStore(rid).ozet())
+        sonuc = kitabi_calistir("", run_id=rid, resume=True)
+        print(sonuc)
+        return
     main()
+
+
+if __name__ == "__main__":
+    _cli_argv()

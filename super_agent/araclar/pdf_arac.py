@@ -77,8 +77,8 @@ def pdf_olustur(dosya_yolu: str, baslik: str = "Rapor", icerik: str = "", yazar:
                         pdfmetrics.registerFont(TTFont("DejaVuMono", mono))
                         font_mono = "DejaVuMono"
                     break
-                except Exception:
-                    pass
+                except Exception as _e:
+                    import sys; print(f'[pdf_arac] uyari: {_e}', file=sys.stderr)
 
         doc = SimpleDocTemplate(
             str(yol), pagesize=A4,
@@ -140,11 +140,10 @@ def pdf_olustur(dosya_yolu: str, baslik: str = "Rapor", icerik: str = "", yazar:
             "basarili": True, "dosya": str(yol), "motor": "reportlab",
             "boyut": yol.stat().st_size, "karakter": len(icerik or ""),
         }, ensure_ascii=False)
-    except ImportError:
-        pass
+    except ImportError as e:
+        import sys; print(f"[pdf_arac] reportlab yok: {e}", file=sys.stderr)
     except Exception as e:
-        # reportlab hata verdiyse fpdf dene
-        pass
+        import sys; print(f"[pdf_arac] reportlab hata, fpdf denenecek: {e}", file=sys.stderr)
 
     try:
         from fpdf import FPDF
@@ -162,8 +161,8 @@ def pdf_olustur(dosya_yolu: str, baslik: str = "Rapor", icerik: str = "", yazar:
                     pdf.set_font("DejaVu", size=14)
                     font_ok = True
                     break
-                except Exception:
-                    pass
+                except Exception as _e:
+                    import sys; print(f'[pdf_arac] uyari: {_e}', file=sys.stderr)
         if not font_ok:
             pdf.set_font("Helvetica", size=14)
         pdf.multi_cell(0, 8, _temizle(baslik)[:100], align="C")

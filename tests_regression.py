@@ -186,6 +186,253 @@ def test_e2e_kod_hatasi_onarilir():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+# --- 2.10.0 ---
+
+def test_surec_baslat_http_server():
+    """surec_baslat + http_istek_stdlib + surec_durdur; süreç kalmamalı."""
+    import json
+    import time
+    from super_agent.surec import surec_baslat, surec_durdur, surec_durum, http_istek_stdlib, tum_surecleri_temizle, _bos_port_bul
+    tum_surecleri_temizle()
+    port = _bos_port_bul(8765)
+    r = json.loads(surec_baslat(
+        f"python3 -m http.server {port}",
+        cwd="/tmp",
+        hazir_port=port,
+        hazir_zaman_asimi=8,
+    ))
+    assert r.get("surec_id"), r
+    sid = r["surec_id"]
+    try:
+        http = json.loads(http_istek_stdlib(f"http://127.0.0.1:{port}/", zaman_asimi=5, yeniden_deneme=4))
+        assert http.get("durum_kodu") == 200, http
+        log = json.loads(__import__("super_agent.surec", fromlist=["surec_log"]).surec_log(sid, 20))
+        assert "log" in log
+    finally:
+        d = json.loads(surec_durdur(sid))
+        assert d.get("durduruldu")
+    durum = json.loads(surec_durum())
+    assert all(not s.get("calisiyor") for s in durum.get("surecler", []) if s.get("surec_id") == sid)
+
+
+def test_komut_calistir_sunucu_reddi_ve_cwd():
+    import json
+    import tempfile
+    from pathlib import Path
+    from super_agent.tools import komut_calistir
+    from super_agent import config
+    r = json.loads(komut_calistir("uvicorn main:app --reload"))
+    assert r.get("sunucu_komutu") or r.get("onerilen_arac") == "surec_baslat", r
+    r2 = json.loads(komut_calistir("python -m http.server 9999"))
+    assert r2.get("sunucu_komutu"), r2
+    # cwd proje klasörü
+    d = Path(tempfile.mkdtemp(prefix="sa_cwd_"))
+    (d / "marker.txt").write_text("x")
+    r3 = json.loads(komut_calistir("cat marker.txt", cwd=str(d)))
+    assert r3.get("cikis_kodu") == 0 and "x" in (r3.get("stdout") or ""), r3
+    # venv proje içinde oluşur
+    r4 = json.loads(komut_calistir("python3 -m venv .venv", cwd=str(d), zaman_asimi=30))
+    assert (d / ".venv" / "bin").is_dir() or r4.get("cikis_kodu") == 0
+    import shutil
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def test_planner_json_varyantlari():
+    from super_agent.planner import plan_temizle, _sezgisel_yedek_plan
+    assert len(plan_temizle([{"aciklama": "adim bir"}, {"step": "adim iki"}])) >= 2
+    assert len(plan_temizle(["birinci is", "ikinci is"])) >= 2
+    # sayılı anahtar / step varyantları plan_temizle ile
+    assert len(plan_temizle([{"adim": "kur venv"}, {"description": "pip install"}])) >= 2
+    p = _sezgisel_yedek_plan("venv kur, fastapi kur, sunucuyu calistir, istek at")
+    assert len(p) >= 3, p
+
+
+def test_guvenlik_bypass_2_10():
+    from super_agent.guvenlik import komut_tehlikeli_mi as t
+    # engellenmeli
+    for k in [
+        "echo hi & rm -rf ~",
+        "echo $(rm -rf ~)",
+        "echo x | xargs rm -rf ~",
+        "sleep 1 & sudo ls",
+        "echo `rm -rf $HOME`",
+        "eval 'rm -rf /'",
+        "find / -delete",
+        "bash -c 'rm -rf ~'",
+    ]:
+        assert t(k), f"engellenmeliydi: {k}"
+    # meşru
+    for k in [
+        "echo hi &",
+        "echo $(pwd)",
+        "ls `pwd`",
+        "sleep 1 & echo done",
+        "find build -name '*.o' -delete",
+        "rm -rf build",
+    ]:
+        assert t(k) is None, f"yanlışlıkla engellendi: {k} -> {t(k)}"
+
+
+def test_e2e_venv_sunucu_istek_takilmadan():
+    """Sahte LLM ile: venv kur → bağımlılık → sunucu (http.server) → istek → durdur akışı takılmaz."""
+    import json
+    import tempfile
+    import shutil
+    from pathlib import Path
+    from unittest.mock import patch
+    from super_agent.surec import surec_baslat, surec_durdur, http_istek_stdlib, _bos_port_bul, tum_surecleri_temizle
+    from super_agent.tools import komut_calistir
+
+    tum_surecleri_temizle()
+    d = Path(tempfile.mkdtemp(prefix="sa_e2e_srv_"))
+    try:
+        # 1) venv
+        r = json.loads(komut_calistir("python3 -m venv .venv", cwd=str(d), zaman_asimi=45))
+        assert (d / ".venv").is_dir(), r
+        # 2) sunucu reddi
+        red = json.loads(komut_calistir("python3 -m http.server 8760", cwd=str(d)))
+        assert red.get("sunucu_komutu"), red
+        # 3) surec_baslat
+        port = _bos_port_bul(8760)
+        (d / "index.html").write_text("<html>ok</html>")
+        b = json.loads(surec_baslat(f"python3 -m http.server {port}", cwd=str(d), hazir_port=port, hazir_zaman_asimi=10))
+        assert b.get("surec_id"), b
+        # 4) istek
+        h = json.loads(http_istek_stdlib(f"http://127.0.0.1:{port}/", yeniden_deneme=5))
+        assert h.get("durum_kodu") == 200, h
+        assert "ok" in (h.get("govde") or "")
+        # 5) durdur
+        surec_durdur(b["surec_id"])
+    finally:
+        tum_surecleri_temizle()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+
+# --- 2.11.0 ---
+
+def test_yapilandirilmis_ozet_surec_id():
+    from super_agent.executor import _yapilandirilmis_ozet
+    s = _yapilandirilmis_ozet("surec_baslat", '{"surec_id":"abc123","pid":42,"port":8000,"hazir":true}')
+    assert "surec_id=abc123" in s, s
+    assert "pid=42" in s, s
+    assert "port=8000" in s, s
+
+
+def test_surec_hazir_mod_hemen():
+    import json, time
+    from super_agent.surec import surec_baslat, surec_durdur, tum_surecleri_temizle
+    tum_surecleri_temizle()
+    t0 = time.time()
+    r = json.loads(surec_baslat("sleep 30", hazir_mod="hemen", hazir_zaman_asimi=30))
+    dt = time.time() - t0
+    assert r.get("surec_id"), r
+    assert r.get("hazir") is None, r
+    assert dt < 3.0, f"hemen modu {dt:.2f}sn sürdü (beklenen <3)"
+    surec_durdur(r["surec_id"])
+    tum_surecleri_temizle()
+
+
+def test_surec_girdi_gonder():
+    import json
+    from super_agent.surec import surec_baslat, surec_girdi_gonder, surec_durdur, surec_log, tum_surecleri_temizle
+    tum_surecleri_temizle()
+    # etkileşimsiz → hata
+    r = json.loads(surec_baslat("sleep 20", hazir_mod="hemen"))
+    sid = r["surec_id"]
+    g = json.loads(surec_girdi_gonder(sid, "hi"))
+    assert g.get("hata"), g
+    hl = g["hata"].lower()
+    assert ("etkilesimli" in hl) or ("etkile" in hl) or ("pipe" in hl), g
+    surec_durdur(sid)
+    # etkileşimli: python stdin okur
+    r2 = json.loads(surec_baslat(
+        "python3 -c \"import sys; open('/tmp/sa_girdi_test.txt','w').write(sys.stdin.read())\"",
+        hazir_mod="hemen", etkilesimli=True))
+    sid2 = r2["surec_id"]
+    g2 = json.loads(surec_girdi_gonder(sid2, "merhaba-dunya"))
+    assert g2.get("gonderildi"), g2
+    # stdin kapat = EOF
+    from super_agent.surec import _SURECLER, _KILIT
+    with _KILIT:
+        k = _SURECLER.get(sid2)
+    if k and k.get("proc") and k["proc"].stdin:
+        k["proc"].stdin.close()
+    import time; time.sleep(0.5)
+    surec_durdur(sid2)
+    tum_surecleri_temizle()
+    from pathlib import Path
+    assert Path("/tmp/sa_girdi_test.txt").exists()
+    assert "merhaba" in Path("/tmp/sa_girdi_test.txt").read_text()
+
+
+def test_surec_kayit_kalici():
+    import json
+    from super_agent.surec import surec_baslat, surec_durdur, tum_surecleri_temizle, _SURECLER, _KILIT
+    tum_surecleri_temizle()
+    r = json.loads(surec_baslat("sleep 25", hazir_mod="hemen"))
+    sid = r["surec_id"]
+    with _KILIT:
+        assert sid in _SURECLER, list(_SURECLER.keys())
+    surec_durdur(sid)
+    with _KILIT:
+        assert sid not in _SURECLER
+    tum_surecleri_temizle()
+
+
+
+def test_sistem_gorevi_faz_tespit():
+    from super_agent.workflow import dinamik_adim_zinciri_cikar as z
+    assert "sistem_gorevi" in z("wifi aginda airodump-ng ile paket yakala ve deauth gonder")
+    assert "sistem_gorevi" in z("nmap ile yerel agi tara")
+    assert "sistem_gorevi" in z("tcpdump ile trafik izle")
+    # proje yazma bozulmasin
+    assert z("todo uygulamasi yaz") == ["proje_yaz"] or "proje_yaz" in z("todo uygulamasi yaz")
+
+
+def test_guvenlik_find_exec_ve_escape():
+    from super_agent.guvenlik import komut_tehlikeli_mi as t, _kabuk_parcalari
+    assert t(r"find / -exec rm -rf {} \;"), "find -exec engellenmeli"
+    assert t("find / -delete"), "find -delete engellenmeli"
+    # \; ayraç sayılmamalı — tek parça
+    parcalar = _kabuk_parcalari(r"find . -name '*.o' -exec rm {} \;")
+    assert len(parcalar) == 1, parcalar
+    # meşru dar find
+    assert t("find build -name '*.o'") is None
+
+
+def test_curl_streaming_surec_yonlendirme():
+    from super_agent.surec import sunucu_komutu_mu
+    assert sunucu_komutu_mu("curl -N http://example.com/stream")
+    assert sunucu_komutu_mu("curl --no-buffer https://x/sse")
+    assert sunucu_komutu_mu("tail -f /var/log/syslog")
+    assert sunucu_komutu_mu("tcpdump -i any")
+    # normal kısa curl engellenmez (sunucu değil)
+    assert not sunucu_komutu_mu("curl -s http://example.com")
+
+
+def test_yakin_arac_surec():
+    import difflib
+    from super_agent.tools import TOOL_MAP
+    assert "surec_baslat" in TOOL_MAP
+    assert "surec_girdi_gonder" in TOOL_MAP
+    yakin = difflib.get_close_matches("surec_basla", list(TOOL_MAP), n=3, cutoff=0.5)
+    assert any("surec" in x for x in yakin), yakin
+
+
+def test_int_parametre_soft_cast():
+    from super_agent.registry import _sarmala
+    def ornek(port: int = 0) -> str:
+        return str(port)
+    fn = _sarmala(ornek)
+    # "port 8000" tarzı
+    out = fn(port="8000")
+    assert out == "8000" or '"8000"' in out or out == "8000"
+    out2 = fn(port="port 9001")
+    assert "9001" in str(out2)
+
+
 if __name__ == "__main__":
     testler = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     hatalar = 0
@@ -200,3 +447,4 @@ if __name__ == "__main__":
             traceback.print_exc()
     print(f"\n{len(testler) - hatalar}/{len(testler)} test geçti")
     sys.exit(1 if hatalar else 0)
+
