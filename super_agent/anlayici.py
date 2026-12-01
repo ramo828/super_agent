@@ -354,7 +354,8 @@ _SISTEM = (
     '  "ozet": 1 cümlelik görev özeti (Türkçe),\n'
     '  "sohbet": true yalnızca selam/teşekkür gibi iş içermeyen mesajsa, aksi halde false,\n'
     '  "proje_adi": kullanıcı açıkça ad verdiyse AYNEN o (a-z0-9_); vermediyse konudan kısa İngilizce/ASCII slug öner (pixel_art_64, todo_app). ASLA proje_yaz, duzenle, arastirma, test gibi faz adları kullanma. null yalnızca sohbetse,\n'
-    '  "fazlar": sıralı liste; yalnızca şunlardan: arastirma, proje_yaz, duzenle, test_ve_debug, dokumantasyon_pdf, sistem_gorevi.\n      sistem_gorevi: kod/proje YAZMAYAN sistem/ağ komutları (izleme, paket yakalama, tarama, pentest, log takibi).\n'
+    '  "fazlar": sıralı liste; yalnızca şunlardan: arastirma, proje_yaz, duzenle, test_ve_debug, dokumantasyon_pdf, sistem_gorevi.\n      sistem_gorevi: kod/proje YAZMAYAN sistem işleri; izleme, ağ komutları ve yerel hatırlatıcı oluşturma/listeleme/silme.\n'
+    "      Doğrudan hatırlatıcı/reminder oluşturma, listeleme veya silme isteğinde sistem_gorevi seç; kod/proje üretme.\n"
     "      Kullanıcının İSTEMEDİĞİ fazı ekleme. 'bilmiyorsan/olursa internetten ara' KOŞULLU izindir: arastirma EKLEME.\n"
     "      Sıfırdan kod/proje isteniyorsa proje_yaz; mevcut projede değişiklik/düzeltme duzenle; derle/çalıştır/test test_ve_debug;\n"
     "      pdf/kitap/rapor isteniyorsa dokumantasyon_pdf,\n"
@@ -406,15 +407,30 @@ def _dogrula(llm: dict, taban: dict, istek: str) -> dict:
     # fazlar
     ham = [f for f in (llm.get("fazlar") or []) if isinstance(f, str) and f in FAZLAR]
     ham = list(dict.fromkeys(ham))
-    pahali = {"dokumantasyon_pdf", "arastirma", "test_ve_debug"}
+    pahali = {"dokumantasyon_pdf", "arastirma", "test_ve_debug", "sistem_gorevi"}
     fazlar = [f for f in ham if f not in pahali or f in taban["fazlar"]]
     if fazlar:
         # sezgisel taban pahalı bir fazı kanıtlıyorsa ama LLM atladıysa ekleme (LLM niyeti daha iyi bilir),
         # yalnızca açık PDF/araştırma isteklerini düşürme: bunlar taban'da varsa geri ekle
         for f in taban["fazlar"]:
-            if f in ("dokumantasyon_pdf",) and f not in fazlar:
+            if (
+                f in ("dokumantasyon_pdf", "test_ve_debug")
+                or f == "arastirma" and taban["internet_arama"] == "zorunlu"
+                or f == "proje_yaz"
+            ) and f not in fazlar:
                 fazlar.append(f)
         spec["fazlar"] = fazlar
+    if "duzenle" in taban["fazlar"] and "proje_yaz" not in taban["fazlar"]:
+        spec["fazlar"] = [f for f in spec["fazlar"] if f != "proje_yaz"]
+        if "duzenle" not in spec["fazlar"]:
+            spec["fazlar"].insert(0, "duzenle")
+    if "sistem_gorevi" in taban["fazlar"] and "proje_yaz" not in taban["fazlar"]:
+        spec["fazlar"] = [f for f in spec["fazlar"] if f != "proje_yaz"]
+        if "sistem_gorevi" not in spec["fazlar"]:
+            spec["fazlar"].insert(0, "sistem_gorevi")
+        if re.search(r"\b(?:hat[ıi]rlatıcı|hat[ıi]rlat|reminders?)\b", (istek or ""), re.I):
+            spec["proje_adi"] = None
+            spec["yeni_proje"] = False
     # LLM yigin uydurmasini ele: pixel art -> python kilidi; metinde gecmeyen dil ekleme
     llm_y = [y.lower() for y in _liste(llm.get("yigin"), 8, 30)]
     if _pixel_art_istegi(istek) and not re.search(r"\b(c\+\+|cpp|qt|qml)\b", (istek or "").lower()):
@@ -441,6 +457,9 @@ def _dogrula(llm: dict, taban: dict, istek: str) -> dict:
         spec["internet_arama"] = "gerekirse"
     if isinstance(llm.get("yeni_proje"), bool):
         spec["yeni_proje"] = llm["yeni_proje"] or "proje_yaz" in spec["fazlar"]
+    if not any(f in spec["fazlar"] for f in ("proje_yaz", "duzenle", "test_ve_debug")):
+        spec["proje_adi"] = None
+        spec["yeni_proje"] = False
     return spec
 
 

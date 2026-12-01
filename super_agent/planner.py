@@ -138,6 +138,55 @@ def _yedek_dosyalar(spec: dict, kok: str) -> list[tuple[str, str]]:
     return [(f"{kok}/main.py", f"Giriş noktası. İstek: {ozet}")]
 
 
+def _python_test_adimi_ekle(plan: list[dict], spec: dict, kok: str, maks: int = 7) -> list[dict]:
+    request = str(spec.get("ozet") or "")
+    test_istegi = bool(re.search(
+        r"\b(?:unittest|pytest|unit\s+tests?)\b|"
+        r"\btest\w*\s+(?:yaz|oluştur|olustur|ekle|create|write)\b|"
+        r"\b(?:write|create|add)\s+(?:unit\s+)?tests?\b",
+        request,
+        re.I,
+    ))
+    if not plan or not test_istegi or "python" not in (spec.get("yigin") or []):
+        return plan
+    plan = plan_temizle(
+        [
+            a["aciklama"] for a in plan
+            if not (
+                re.search(
+                    r"\b(?:dosya|file)\w*\b.{0,80}\b(?:test|unittest|pytest)\w*\b"
+                    r".{0,80}\b(?:ekle|yaz|aktar|import|include|embed)\b|"
+                    r"\b(?:test(?:ler|leri)?|unittest|pytest)\s+"
+                    r"(?:fonksiyon(?:ları|lari)?|kod(?:u|larını|larini)?|modül(?:ü|u)?|dosya(?:sı|si)?)"
+                    r".{0,80}\b(?:ekle|yaz|aktar|include|embed)\b",
+                    re.split(r"\b(?:İstek|Request):", a["aciklama"], maxsplit=1, flags=re.I)[0],
+                    re.I,
+                )
+                and not re.search(r"\b(?:test[_-][\w.-]+|[\w.-]+[_-]test)\.py\b", a["aciklama"], re.I)
+                and not re.search(
+                    r"\b(?:run|execute|çalıştır|calistir|test\s+et)\b.{0,50}\b(?:test|tests|unittest|pytest)\b",
+                    a["aciklama"],
+                    re.I,
+                )
+            )
+        ],
+        "proje",
+        maks=maks,
+    )
+    test_dosyasi_var = any(
+        re.search(r"\b(?:test[_-][\w.-]+|[\w.-]+[_-]test)\.py\b", a["aciklama"], re.I)
+        for a in plan
+    )
+    if test_dosyasi_var:
+        return plan
+    return plan_temizle(
+        [a["aciklama"] for a in plan]
+        + [f"dosya_yaz: {kok}/test_main.py — unittest ile istenen davranışları test et"],
+        "proje",
+        maks=maks,
+    )
+
+
 _DOSYA_YAZAN_RE = re.compile(
     r"dosya_yaz|metin_degistir|\b[\w/-]+\.(?:py|js|ts|tsx|jsx|cpp|hpp|h|c|go|rs|qml|html|css|json|toml|txt|md|sh|java|kt|dart|ino)\b"
     r"|\b(?:kod|dosya|script|betik|uygulama|endpoint|uç\s*nokta)\w*\s+(?:yaz|oluştur|olustur)\b|\byaz(?:ıl|il)?\b|\bimplement",
@@ -303,6 +352,7 @@ def plan_olustur(kullanici_istegi: str, onceki_baglam=None, proje_ozeti: str | N
             "Sistem/ağ görev planlayıcısısın. YALNIZCA JSON liste: [{\"id\":1,\"aciklama\":\"...\"}].\n"
             "Kod/proje YAZMA. Komut ve süreç araçlarını kullan:\n"
             "- Kısa komutlar: komut_calistir\n"
+            "- Hatırlatıcı ekleme/listeleme/silme: hatirlatici_ekle/hatirlatici_listele/hatirlatici_sil araçlarını doğrudan kullan; dosya veya kod üretme.\n"
             "- Uzun/izleme/yakalama/sunucu: surec_baslat (hazir_mod='hemen' — hazır sinyali olmayan komutlar için; "
             "port açan servislerde hazir_port; log satırı bekliyorsan hazir_regex)\n"
             "- Log oku: surec_log; durdur: surec_durdur; girdi: surec_girdi_gonder (etkilesimli=True gerekir)\n"
@@ -330,7 +380,11 @@ def plan_olustur(kullanici_istegi: str, onceki_baglam=None, proje_ozeti: str | N
         maks, tur = 7, "proje"
     elif niyet == "arastirma" or faz in ("arastirma", "pdf"):
         sistem = ("Araştırma planlayıcısısın. YALNIZCA JSON liste: [{\"id\":1,\"aciklama\":\"...\"}].\n"
-                  "web_ara + web_getir ile konuyu öğren; özetle; ogren ile kaydet.\n"
+                  "Önce web_ara yap; web_getir için yalnızca arama sonucunda bulunan, soruyla ilgili URL'yi kullan. "
+                  "Plan adımlarına doğrulanmamış cevap/tarih koyma ve araç çıktısı gelmeden olgusal iddia üretme.\n"
+                  "Resmi kaynak istenirse resmi birincil kaynağı aç, cevabı doğrula ve URL'yi sonuçta ver. "
+                  "Yalnızca web_ara, web_getir ve gerekiyorsa ogren kullan; hatırlatıcı/süreç/komut araçlarını kullanma.\n"
+                  "Bulduklarını kısaca özetle; gerekiyorsa ogren ile kaydet.\n"
                   + ("Son adımda pdf_olustur ile belge üret.\n" if force_pdf else "pdf_olustur kullanma.\n")
                   + "Uygulama kodu yazma. En fazla 5 adım.")
         user = f"Araştırma (konu: {konu}):\n{kullanici_istegi}\n"
@@ -406,27 +460,9 @@ def plan_olustur(kullanici_istegi: str, onceki_baglam=None, proje_ozeti: str | N
         print("[planner] LLM planı hiç dosya yazmıyor; dosya_yaz adımları ekleniyor", file=sys.stderr)
         plan = plan_dosya_adimlariyla_tamamla(plan, spec, kok)
 
-    test_istegi = bool(re.search(
-        r"\b(?:unittest|pytest|unit\s+tests?)\b|"
-        r"\btest\w*\s+(?:yaz|oluştur|olustur|ekle|create|write)\b|"
-        r"\b(?:write|create|add)\s+(?:unit\s+)?tests?\b",
-        kullanici_istegi or "",
-        re.I,
-    ))
-    if plan and tur == "proje" and test_istegi and "python" in (spec.get("yigin") or []):
-        test_dosyasi_var = any(
-            re.search(r"\btest[_-][\w.-]+\.py\b|dosya_yaz[^\n]*test", a["aciklama"], re.I)
-            for a in plan
-        )
-        if not test_dosyasi_var:
-            plan = plan_temizle(
-                [a["aciklama"] for a in plan]
-                + [f"dosya_yaz: {kok}/test_main.py — unittest ile istenen davranışları test et"],
-                "proje",
-                maks=7,
-            )
-
     if plan:
+        if tur in ("proje", "duzenle"):
+            plan = _python_test_adimi_ekle(plan, {**spec, "ozet": kullanici_istegi}, kok)
         return plan
 
     # Yedek plana düşüldü — nedeni logla
@@ -442,8 +478,10 @@ def plan_olustur(kullanici_istegi: str, onceki_baglam=None, proje_ozeti: str | N
             p.append(f"pdf_olustur: '{konu}' bölümlü Türkçe belge")
         return plan_temizle(p)
     if tur == "duzenle":
-        return plan_temizle([f"dosya_oku ile ilgili dosyaları incele ve isteği uygula: {kullanici_istegi[:300]}"])
+        plan = plan_temizle([f"dosya_oku ile ilgili dosyaları incele ve isteği uygula: {kullanici_istegi[:300]}"])
+        return _python_test_adimi_ekle(plan, {**spec, "ozet": kullanici_istegi}, kok)
     if tur == "proje":
-        return _yedek_plan(spec, kok)
+        plan = _yedek_plan(spec, kok)
+        return _python_test_adimi_ekle(plan, {**spec, "ozet": kullanici_istegi}, kok)
     # Genel: isteği eylemlere böl
     return _sezgisel_yedek_plan(kullanici_istegi, maks)

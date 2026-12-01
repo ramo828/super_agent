@@ -31,6 +31,8 @@ _KALIPLAR: dict[str, list[str]] = {
         r"\bbilgi\s*topla", r"\bnedir\b", r"\bözellikleri", r"\bozellikleri",
         r"\bincele", r"\baraştırıp", r"\barastirip", r"\böğren\b", r"\bogren\b",
         r"\banaliz\s*et", r"\bkaynak\s*tara",
+        r"\bweb\s+üzerinden\b.{0,160}\b(?:bul|ara|araştır|arastir|find|search|verify)\b",
+        r"\bonline\b.{0,80}\b(?:find|search|verify|research)\b",
     ],
     "proje_yaz": [
         r"\bproje\w*\s*(yaz|oluştur|olustur)", r"\buygulama\w*\s*(yaz|oluştur|olustur)",
@@ -69,6 +71,7 @@ _KALIPLAR: dict[str, list[str]] = {
     ],
     "sistem_gorevi": [
         r"\btara\b", r"\btaramak\b", r"\bizle\b", r"\byakala\b", r"\bdinle\b",
+        r"\bhat[ıi]rlatıcı\b", r"\bhat[ıi]rlat\b", r"\breminders?\b",
         r"\bpaket\b", r"\ba[gğ]\b", r"\bnetwork\b", r"\bscan\b", r"\bcapture\b",
         r"\bmonitor\b", r"\bhandshake\b", r"\bdeauth\b", r"\bpentest\b",
         r"\bsızma\b", r"\bsizma\b", r"\bgüvenlik\s*test", r"\bguvenlik\s*test",
@@ -179,8 +182,8 @@ def dinamik_adim_zinciri_cikar(istek: str) -> List[str]:
 def internet_modu(istek: str) -> str:
     """'yok' | 'gerekirse' | 'zorunlu': kullanıcı internet araması istiyor mu?"""
     t = (istek or "").lower()
-    m = re.search(r"\b(internet|web|google|online|çevrimiçi|cevrimici|net)\w*\b.{0,40}\b(ara|arama|araştır|arastir|bak|öğren|ogren)", t) \
-        or re.search(r"\b(ara|araştır|arastir)\w*\b.{0,30}\b(internet|web|google)\w*", t)
+    m = re.search(r"\b(internet|web|google|online|çevrimiçi|cevrimici|net)\w*\b.{0,160}\b(ara|arama|araştır|arastir|bak|öğren|ogren|bul|find|search|verify)", t) \
+        or re.search(r"\b(ara|araştır|arastir|bul|find|search|verify)\w*\b.{0,40}\b(internet|web|google)\w*", t)
     if not m:
         return "yok"
     return "gerekirse" if _KOSULLU.search(t) else "zorunlu"

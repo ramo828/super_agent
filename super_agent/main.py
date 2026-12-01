@@ -19,6 +19,7 @@ import re
 import time
 import json
 import sys
+import threading
 import super_agent.config as cfg
 
 # Geriye dönük dışa aktarım
@@ -74,17 +75,22 @@ def _hata_ogren(hatalar: str, proje: str | None, dongu: int):
 
 
 def _model_yukselt(mevcut_ayar: str, hedef: str, rol: str) -> str | None:
-    """VRAM politikasına uygun yükseltme; 4GB kartta ağır model varsayılan kapalı."""
+    """Kurulu ve mevcut bellek bütçesine sığan modele yükselt."""
     y = model_secici.guvenli_yukselt(mevcut_ayar, hedef, rol)
     if not y:
         if hedef and not model_var_mi(hedef):
             print(f"{C.DIM}[*] {rol} yükseltmesi atlandı: {hedef} kurulu değil{C.R}")
         elif hedef:
-            print(f"{C.DIM}[*] {rol} yükseltmesi atlandı (VRAM/politika): {hedef} — SUPER_AGENT_ESKALASYON=1 ile aç{C.R}")
+            print(f"{C.DIM}[*] {rol} yükseltmesi atlandı (bellek bütçesi/politika): {hedef}; "
+                  "yalnızca uygun bellek varsa SUPER_AGENT_ESKALASYON=1 ile büyük model sınırını aş{C.R}")
         return None
     if getattr(cfg, mevcut_ayar) == y:
         return None
-    print(f"{C.YELLOW}[*] {rol} → {y}{C.R} {C.DIM}(VRAM~{model_secici._vram_tahmini(y):.1f}GB){C.R}")
+    hw = model_secici.hardware.snapshot(refresh=True)
+    size = model_secici.hardware.model_size_gb(y, model_secici._vram_tahmini(y))
+    estimate = model_secici.hardware.model_load_estimate(size or 0, hw.vram_free_gb)
+    ram = f"{estimate:.1f}/{hw.ram_available_gb:.1f}G RAM" if hw.ram_available_gb is not None else "RAM bilinmiyor"
+    print(f"{C.YELLOW}[*] {rol} → {y}{C.R} {C.DIM}(model~{size or 0:.1f}G, {ram}){C.R}")
     return y
 
 
@@ -114,17 +120,20 @@ def _self_healing(kullanici_istegi: str, proje_adi, onceki_baglam, kayitlar, der
             print(f"{C.RED}[!]{C.R} {C.DIM}{hatalar[:700]}{C.R}")
             _hata_ogren(hatalar, dogrulama.get("proje"), dongu)
 
-            if ayni_imza + 1 >= AYNI_HATA_LIMITI:
-                print(f"{C.RED}[-] Aynı hata {ayni_imza + 1} kez tekrarlandı; döngü durduruluyor.{C.R}")
-                return dogrulama, False
+            model_degisti = False
             if dongu >= ESCALATE_PLANNER_AFTER or ayni_imza >= 1:
                 y = _model_yukselt("PLANNER_MODEL", PLANNER_ESCALATION, "Planner")
                 if y:
                     cfg.PLANNER_MODEL = y
+                    model_degisti = True
             if dongu >= ESCALATE_EXECUTOR_AFTER or ayni_imza >= 1:
                 y = _model_yukselt("EXECUTOR_MODEL", EXECUTOR_ESCALATION, "Executor")
                 if y:
                     cfg.EXECUTOR_MODEL = y
+                    model_degisti = True
+            if ayni_imza + 1 >= AYNI_HATA_LIMITI and not model_degisti:
+                print(f"{C.RED}[-] Aynı hata {ayni_imza + 1} kez tekrarlandı; farklı model/strateji kalmadığı için durduruluyor.{C.R}")
+                return dogrulama, False
 
             sonuc = onarim.onar(spec, dogrulama.get("proje") or kok, dogrulama, kullanici_istegi, tur=dongu, onceki=denemeler)
             for u in sonuc["uygulanan"]:
@@ -146,6 +155,8 @@ def _self_healing(kullanici_istegi: str, proje_adi, onceki_baglam, kayitlar, der
 def _faz_istek(faz: str, kullanici_istegi: str, onceki_ozet: str) -> str:
     if faz == "arastirma":
         return (f"{kullanici_istegi}\n\n[FAZ: araştirma] Yalnızca web_ara/web_getir/ogren ile bilgi topla. "
+                "Önce üretilen hedefli İngilizce alt-soruları ara; sonuç yetersizse yerel dil sorgusuna geç. "
+                "Kullanıcının ham isteğini, dosya yollarını, kimlik bilgilerini veya gizli metinleri arama motoruna gönderme. "
                 "Kod veya PDF yazma (kullanıcı PDF istemedikçe).")
     if faz == "proje_yaz":
         return (f"{kullanici_istegi}\n\n[FAZ: proje_yaz] Gerçek kaynak dosyaları yaz (klasor_olustur, dosya_yaz). "
@@ -156,6 +167,7 @@ def _faz_istek(faz: str, kullanici_istegi: str, onceki_ozet: str) -> str:
         return (f"{kullanici_istegi}\n\n[FAZ: test_ve_debug] proje_tani_ve_test_et veya komut_calistir ile derle/test et; hataları düzelt.")
     if faz == "sistem_gorevi":
         return (f"{kullanici_istegi}\n\n[FAZ: sistem_gorevi] Kod yazma. surec_baslat/komut_calistir/surec_log/surec_durdur/http_istek_stdlib kullan. "
+                "Hatırlatıcı oluşturma/listeleme/silme isteğinde hatirlatici_* araçlarını kullan. "
                 "Uzun izleme için hazir_mod=hemen; her bağımsız süreç ayrı adım.")
     if faz == "dokumantasyon_pdf":
         return (f"{kullanici_istegi}\n\n[FAZ: dokumantasyon_pdf] pdf_olustur ile kılavuz/rapor üret.\nBağlam:\n{onceki_ozet[:2500]}")
@@ -193,7 +205,7 @@ def _sohbet_yaniti(istek: str) -> str:
         return "Merhaba! Nasıl yardımcı olabilirim?"
 
 
-def super_agent(kullanici_istegi: str) -> str:
+def _super_agent_run(kullanici_istegi: str) -> str:
     if not session_mgr.current_session_id:
         session_mgr.create_session("Yeni Görev")
 
@@ -220,8 +232,11 @@ def super_agent(kullanici_istegi: str) -> str:
     session_mgr.save()
 
     print(f"{C.CYAN}{C.B}[*]{C.R} İstek: {C.WHITE}{kullanici_istegi}{C.R}")
-    print(f"{C.DIM}    plan={cfg.PLANNER_MODEL} exec={cfg.EXECUTOR_MODEL} "
-          f"vram={model_secici.VRAM_LIMIT_GB}G eskalasyon={'acik' if model_secici.ESKALASYON_IZIN else 'kapali'}{C.R}")
+    hw = model_secici.hardware.snapshot()
+    ram = f"{hw.ram_available_gb:.1f}/{hw.ram_total_gb:.1f}G" if hw.ram_available_gb is not None and hw.ram_total_gb is not None else "bilinmiyor"
+    vram = f"{hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f}G" if hw.vram_free_gb is not None and hw.vram_total_gb is not None else "bilinmiyor"
+    print(f"{C.DIM}    plan={cfg.PLANNER_MODEL} exec={cfg.EXECUTOR_MODEL} RAM={ram} VRAM={vram} "
+          f"eskalasyon={'acik' if model_secici.ESKALASYON_IZIN else 'kapali'}{C.R}")
 
     # --- 2.14: brief bir kez → orkestratör ---
     try:
@@ -261,6 +276,16 @@ def super_agent(kullanici_istegi: str) -> str:
         session_mgr.save()
         return yanit
 
+    from . import skill_manager
+    try:
+        skills = skill_manager.select_skills(kullanici_istegi)
+    except ValueError as exc:
+        print(f"{C.YELLOW}[!] Skill Manager yükleme uyarısı: {exc}{C.R}")
+        skills = []
+    skill_prompt = skill_manager.prompt_context(skills)
+    if skills:
+        print(f"{C.DIM}    skills={', '.join(skill['name'] for skill in skills)}{C.R}")
+
     zincir = list(spec.get("fazlar") or []) or ["arastirma"]
     print(f"{C.DIM}    anlama={spec.get('kaynak')} zincir={zincir} proje={spec.get('proje_adi')} "
           f"yığın={spec.get('yigin')} internet={spec.get('internet_arama')}{C.R}")
@@ -282,6 +307,23 @@ def super_agent(kullanici_istegi: str) -> str:
     for idx, faz in enumerate(zincir, 1):
         print(f"{C.CYAN}[*] Adım {idx}/{len(zincir)} — {faz_aciklama(faz)} ({faz}){C.R}")
         istek_f = _faz_istek(faz, kullanici_istegi, "\n".join(birikim[-6:]))
+        if skill_prompt:
+            istek_f += "\n\n" + skill_prompt
+        if faz == "arastirma":
+            from .research import plan_queries
+            query_plan = plan_queries(kullanici_istegi, cfg.PLANNER_MODEL)
+            if query_plan.get("english"):
+                istek_f += (
+                    "\n\n[ARAŞTIRMA SORULARI — önce İngilizce ara, sonuçlar yetersizse yerel dile geç]\n"
+                    + "\n".join(f"- {query}" for query in query_plan["english"])
+                )
+                if query_plan.get("local"):
+                    istek_f += "\nYerel dil yedeği (yalnızca gerekirse):\n" + "\n".join(
+                        f"- {query}" for query in query_plan["local"]
+                    )
+                print(f"{C.DIM}    web sorguları (EN): {' | '.join(query_plan['english'])}{C.R}")
+            if query_plan.get("uyari"):
+                print(f"{C.YELLOW}[!] Araştırma sorgusu: {query_plan['uyari']}{C.R}")
         haf = learner.hafiza_baglami(istek_f, session_mgr.current_session_id, session_mgr.pencere_baslangic_zamani())
         planner_faz = {"arastirma": "arastirma", "proje_yaz": "proje", "duzenle": "duzenle",
                        "test_ve_debug": "test", "dokumantasyon_pdf": "pdf",
@@ -339,6 +381,38 @@ def super_agent(kullanici_istegi: str) -> str:
     return sonuc
 
 
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def _timer_tick(started: float, stop: threading.Event) -> None:
+    while not stop.wait(1):
+        if sys.stderr.isatty():
+            print(f"\r⏱ Çalışma süresi {_format_elapsed(time.monotonic() - started)}",
+                  end="", file=sys.stderr, flush=True)
+
+
+def super_agent(kullanici_istegi: str) -> str:
+    started = time.monotonic()
+    stop = threading.Event()
+    ticker = threading.Thread(target=_timer_tick, args=(started, stop), daemon=True)
+    print("[⏱] Görev başladı (00:00)")
+    if sys.stderr.isatty():
+        ticker.start()
+    try:
+        return _super_agent_run(kullanici_istegi)
+    finally:
+        stop.set()
+        if ticker.is_alive():
+            ticker.join(timeout=1)
+        if sys.stderr.isatty():
+            print("\r\033[K", end="", file=sys.stderr, flush=True)
+        print(f"[⏱] Toplam çalışma süresi: {_format_elapsed(time.monotonic() - started)}")
+
+
 def komut_isle(user_input: str) -> bool:
     parcalar = user_input.strip().split(maxsplit=1)
     komut, arg = parcalar[0].lower(), (parcalar[1].strip() if len(parcalar) > 1 else "")
@@ -348,6 +422,76 @@ def komut_isle(user_input: str) -> bool:
             print("Kullanım: /hafiza <konu>")
         for n in notlar:
             print(f"- [{n['kind']}] {n['title'] or n['source']}: {' '.join(n['content'].split())[:200]}")
+    elif komut == "/skills":
+        from . import skill_manager
+        parts = arg.split(maxsplit=1)
+        sub = parts[0].lower() if parts else ""
+        remainder = parts[1] if len(parts) > 1 else ""
+        if sub in ("ekle", "add"):
+            fields = [part.strip() for part in remainder.split("|", 3)]
+            if len(fields) != 4:
+                print("Kullanım: /skills ekle ad | açıklama | tetikleyici1,tetikleyici2 | talimat")
+            else:
+                path = skill_manager.add_skill(
+                    fields[0], fields[1], [word.strip() for word in fields[2].split(",") if word.strip()], fields[3],
+                )
+                print(f"Skill kaydedildi (JSON talimatı, kod çalıştırılmaz): {path}")
+        else:
+            query = remainder if sub == "ara" else arg
+            matches = skill_manager.search_skills(query)
+            if not matches:
+                print("Eşleşen skill yok.")
+            for skill in matches:
+                print(f"- {skill['name']} [{skill['source']}]: {skill['description']}")
+                print(f"  Araçlar: {', '.join(skill.get('tools') or []) or '-'}")
+    elif komut == "/egitim":
+        from . import finetune
+        parts = arg.split(maxsplit=1)
+        sub = parts[0].lower() if parts else ""
+        remainder = parts[1] if len(parts) > 1 else ""
+        if sub in ("ekle", "add"):
+            fields = [part.strip() for part in remainder.split("||", 3)]
+            if len(fields) != 4 or fields[3].upper() != "ONAYLI":
+                print("Kullanım: /egitim ekle soru || doğrulanmış yanıt || kaynak || ONAYLI")
+            else:
+                example_id = finetune.add_verified_example(fields[0], fields[1], fields[2], verified=True)
+                print("Örnek eklendi." if example_id else "Bu örnek zaten kayıtlı.")
+        elif sub in ("disaaktar", "export"):
+            path, count = finetune.export_jsonl()
+            print(f"{count} doğrulanmış örnek JSONL olarak dışa aktarıldı: {path}")
+            print("Bu yalnızca eğitim verisi üretir; Ollama model ağırlıklarını değiştirmez.")
+        else:
+            print(
+                f"Doğrulanmış örnek: {finetune.verified_count()} | "
+                "Komutlar: /egitim ekle soru || yanıt || kaynak || ONAYLI, /egitim disaaktar"
+            )
+    elif komut == "/hatirlatici":
+        from . import reminders
+        parts = arg.split(maxsplit=1)
+        sub = parts[0].lower() if parts else ""
+        remainder = parts[1] if len(parts) > 1 else ""
+        if sub in ("ekle", "add"):
+            fields = [part.strip() for part in remainder.split("|", 1)]
+            if len(fields) != 2:
+                print("Kullanım: /hatirlatici ekle YYYY-MM-DDTHH:MM | hatırlatma metni")
+            else:
+                try:
+                    result = reminders.add_reminder(fields[1], fields[0])
+                    print(f"Hatırlatıcı #{result['id']} kaydedildi: {result['due_at']} — {result['message']}")
+                except ValueError as exc:
+                    print(f"Hatırlatıcı eklenemedi: {exc}")
+        elif sub in ("sil", "delete"):
+            try:
+                removed = reminders.delete_reminder(int(remainder))
+                print("Hatırlatıcı silindi." if removed else "Bu kimlikle hatırlatıcı bulunamadı.")
+            except ValueError as exc:
+                print(f"Hatırlatıcı silinemedi: {exc}")
+        else:
+            items = reminders.list_reminders()
+            if not items:
+                print("Bekleyen hatırlatıcı yok.")
+            for item in items:
+                print(f"- #{item['id']} {item['due_at']}: {item['message']}")
     elif komut == "/proje":
         if arg:
             anlayici.aktif_proje_yaz(arg, str(cfg.PROJECT_ROOT / arg), [], "elle seçildi")
@@ -357,7 +501,10 @@ def komut_isle(user_input: str) -> bool:
         print(f"Silinen not: {kb.tur_sil(turler)} (türler: {', '.join(turler)})")
     elif komut == "/durum":
         ist = kb.istatistik()
-        print(f"Hafıza: {ist['toplam_not']} | plan={cfg.PLANNER_MODEL} exec={cfg.EXECUTOR_MODEL}")
+        hw = model_secici.hardware.snapshot(refresh=True)
+        ram = f"{hw.ram_available_gb:.1f}/{hw.ram_total_gb:.1f}G" if hw.ram_available_gb is not None and hw.ram_total_gb is not None else "bilinmiyor"
+        vram = f"{hw.vram_free_gb:.1f}/{hw.vram_total_gb:.1f}G" if hw.vram_free_gb is not None and hw.vram_total_gb is not None else "bilinmiyor"
+        print(f"Hafıza: {ist['toplam_not']} | plan={cfg.PLANNER_MODEL} exec={cfg.EXECUTOR_MODEL} | RAM={ram} VRAM={vram}")
     elif komut == "/model":
         par = arg.split()
         if not par:
@@ -407,13 +554,23 @@ def main():
 {C.CYAN}{C.B}╔══════════════════════════════════════════╗
 ║      Super Agent {VERSION}  ·  CLI          ║
 ╚══════════════════════════════════════════╝{C.R}
-{C.DIM}/gecmis /yeni /hafiza /durum /model /proje /temizle /oku /tara /ogren
+{C.DIM}/gecmis /yeni /hafiza /durum /model /proje /temizle /oku /tara /ogren /skills /egitim /hatirlatici
 Dinamik zincir: arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_pdf | sistem_gorevi
 /devam <run_id>  ·  python -m super_agent --resume <run_id>
 Çıkış: çık | q{C.R}
 """)
     sid = session_mgr.devam_et_veya_olustur("Yeni Görev")
     kb.bakim()
+    reminder_stop = threading.Event()
+    from .reminders import run_service as reminder_service
+
+    def reminder_notice(message: str) -> None:
+        print(f"\n[{message}]", file=sys.stderr, flush=True)
+
+    reminder_thread = threading.Thread(
+        target=reminder_service, args=(reminder_stop, reminder_notice), daemon=True,
+    )
+    reminder_thread.start()
     if session_mgr.history:
         print(f"{C.GREEN}[*]{C.R} Oturum {sid} ({len(session_mgr.history)} kayıt)")
 
@@ -443,7 +600,8 @@ Dinamik zincir: arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_
                     sonuc = kitabi_calistir("", run_id=rid, resume=True)
                     print(sonuc)
                 continue
-            if komut.split()[0] in ("/hafiza", "/durum", "/benchmark", "/zeka", "/ogren", "/oku", "/tara", "/model", "/proje", "/temizle"):
+            if komut.split()[0] in ("/hafiza", "/durum", "/benchmark", "/zeka", "/ogren", "/oku", "/tara",
+                                    "/model", "/proje", "/temizle", "/skills", "/egitim", "/hatirlatici"):
                 komut_isle(raw)
                 continue
             if komut == "/yeni":
@@ -459,6 +617,8 @@ Dinamik zincir: arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_
                 session_mgr.add_turn("assistant", f"Hata: {e}", {"basarili": False})
                 session_mgr.save()
     session_mgr.save()
+    reminder_stop.set()
+    reminder_thread.join(timeout=2)
     print(f"{C.DIM}Kayıt edildi.{C.R}")
 
 

@@ -225,6 +225,29 @@ def _istege_gore_brief_duzelt(brief: dict, istek: str) -> dict:
         if re.search(r"\bmavi\b", norm):
             bicim["renk_temasi"] = sezgisel["bicim_istegi"]["renk_temasi"]
 
+    research_request = bool(re.search(
+        r"\b(?:internet|web|online|çevrimiçi|cevrimici|araştır|arastir|search|research|verify)\b",
+        norm,
+    ))
+    file_request = bool(re.search(
+        r"\b(?:pdf|kitap|csv|excel|spreadsheet|download|indir|export)\b|"
+        r"\b(?:dosya|file)\s+(?:oluştur|olustur|yaz|kaydet|create|write|save)\b",
+        norm,
+    ))
+    if research_request and not file_request:
+        brief["gorev_turu"] = "diger"
+        brief.setdefault("teslim", {})["bicim"] = "cevap"
+        brief["teslim"]["yol_tercihi"] = None
+        brief.setdefault("arastirma", {})["gerekli"] = True
+        brief["arastirma"]["dil"] = "en"
+
+    direct_reminder = bool(re.search(r"\b(?:hat[ıi]rlatıcı|hat[ıi]rlat|reminders?)\b", norm))
+    project_feature = bool(re.search(r"\b(?:uygulama|program|proje|app|feature|özellik|ozellik)\b", norm))
+    if direct_reminder and not project_feature:
+        brief["gorev_turu"] = "sistem"
+        brief.setdefault("teslim", {})["bicim"] = "cevap"
+        brief.setdefault("zamanlama", {})["var"] = False
+
     return brief
 
 
@@ -271,4 +294,4 @@ def brief_cikar(istek: str, llm_fn=None) -> dict:
                     return _istege_gore_brief_duzelt(brief2, istek)
         except Exception:
             pass
-    return sezgisel_brief(istek)
+    return _istege_gore_brief_duzelt(sezgisel_brief(istek), istek)

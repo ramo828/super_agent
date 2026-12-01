@@ -22,6 +22,7 @@ FAZ_ARAC: dict[str, set[str]] = {
     "sistem_gorevi": {
         "komut_calistir", "surec_baslat", "surec_durdur", "surec_log", "surec_durum",
         "surec_girdi_gonder", "http_istek_stdlib", "dosya_oku",
+        "hatirlatici_ekle", "hatirlatici_listele", "hatirlatici_sil",
     },
 }
 

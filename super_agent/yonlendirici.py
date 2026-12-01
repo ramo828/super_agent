@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
+
+from . import hardware
+from .llm import kurulu_modeller
 
 ROLLER = {
     "planlayici", "arastirmaci", "ozetleyici", "yazar_uzun", "kodlayici",
@@ -34,6 +38,7 @@ _VARSAYILAN_KATALOG = [
 
 
 def katalog_yukle(yol: str | Path | None = None) -> list[dict]:
+    katalog = None
     for aday in (
         Path(yol) if yol else None,
         Path("super_agent/modeller.json"),
@@ -41,10 +46,52 @@ def katalog_yukle(yol: str | Path | None = None) -> list[dict]:
     ):
         if aday and aday.exists():
             try:
-                return json.loads(aday.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-    return list(_VARSAYILAN_KATALOG)
+                data = json.loads(aday.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                if yol and aday == Path(yol):
+                    raise ValueError(f"Model kataloğu okunamadı: {aday}: {exc}") from exc
+                continue
+            if isinstance(data, list):
+                katalog = data
+                break
+    katalog = katalog or list(_VARSAYILAN_KATALOG)
+    kurulu = kurulu_modeller()
+    if not kurulu:
+        return katalog
+    bilinen = {item.get("ad") for item in katalog}
+    for ad in sorted(kurulu):
+        if ad in bilinen:
+            continue
+        low = ad.lower()
+        size = hardware.model_size_gb(ad)
+        if "gemma4" in low:
+            strengths = ["kod", "plan", "json", "denetim", "ozet", "vizyon"]
+            tools = True
+        elif "coder" in low:
+            strengths = ["kod"]
+            tools = True
+        elif "qwen" in low:
+            strengths = ["plan", "json", "ozet"]
+            tools = "2.5" in low
+        elif any(token in low for token in ("llava", "vision", "minicpm-v", "bakllava")):
+            strengths = ["vizyon"]
+            tools = False
+        else:
+            strengths = ["ozet"]
+            tools = False
+        katalog.append({
+            "ad": ad,
+            "saglayici": "ollama",
+            "seviye": 1 if size and size > 5.5 else 0,
+            "ctx": 6144 if size and size > 5.5 else 8192,
+            "arac_destegi": tools,
+            "diller": ["tr", "en"],
+            "guclu_yonler": strengths,
+            "vram_gb": size or 0,
+            "maliyet": 0,
+            "olculen": {},
+        })
+    return katalog
 
 
 def yonlendir(
@@ -58,6 +105,8 @@ def yonlendir(
     """Rol eşleşmesi önce; VRAM aşımı ceza (eleme değil). Kurulu olmayan asla seçilmez."""
     gorev = gorev or {}
     katalog = katalog or katalog_yukle()
+    if kurulu is None:
+        kurulu = kurulu_modeller()
     rol = rol if rol in ROLLER else "planlayici"
     ihtiyac_ctx = int(gorev.get("ctx_ihtiyac") or 2048)
     arac = bool(gorev.get("arac") or rol in ("kodlayici", "planlayici"))
@@ -65,11 +114,19 @@ def yonlendir(
     tercih = ROL_GUCLER.get(rol, [])
 
     adaylar = []
+    device = hardware.snapshot()
+    force_large = os.getenv("SUPER_AGENT_ESKALASYON") == "1"
     for m in katalog:
         if sadece_yerel and m.get("saglayici") not in (None, "ollama"):
             continue
         if kurulu is not None and m["ad"] not in kurulu:
             continue
+        if m.get("saglayici") in (None, "ollama"):
+            size = float(m.get("vram_gb") or 0)
+            if size <= 0 or not hardware.model_can_load(
+                m["ad"], size, force_large=force_large, hardware=device
+            )[0]:
+                continue
         # sert filtreler (yeteneksizlik)
         if int(m.get("ctx") or 0) < ihtiyac_ctx:
             continue
@@ -80,11 +137,16 @@ def yonlendir(
         adaylar.append(dict(m))
 
     if not adaylar:
-        # en azından kurulu yerel bir model
+        # Bellek sınırını aşan veya kurulu olmayan modeli yedek olarak seçme.
         for m in katalog:
             if kurulu is not None and m["ad"] not in kurulu:
                 continue
             if sadece_yerel and m.get("saglayici") not in (None, "ollama"):
+                continue
+            size = float(m.get("vram_gb") or 0)
+            if size <= 0 or not hardware.model_can_load(
+                m["ad"], size, force_large=force_large, hardware=device
+            )[0]:
                 continue
             adaylar.append(dict(m))
             break
@@ -97,14 +159,27 @@ def yonlendir(
             if etiket in g:
                 s += 100 - i * 10
                 break
-        # ölçülen kalite
+        # Ölçülen kalite 0-100 aralığında saklanır; rol eşleşmesi önceliklidir.
         olc = m.get("olculen") or {}
         if isinstance(olc, dict) and olc.get("kalite_skoru"):
-            s += float(olc["kalite_skoru"])
+            s += float(olc["kalite_skoru"]) * 0.1
+        if isinstance(olc, dict):
+            metrik = {
+                "kodlayici": "kod_skoru",
+                "planlayici": "talimat_skoru",
+                "elestirmen": "talimat_skoru",
+                "ozetleyici": "talimat_skoru",
+                "yazar_uzun": "talimat_skoru",
+                "arastirmaci": "arac_skoru",
+            }.get(rol)
+            if metrik and olc.get(metrik) is not None:
+                s += float(olc[metrik]) * 0.1
+            if arac and olc.get("arac_skoru") is not None:
+                s += float(olc["arac_skoru"]) * 0.05
         # VRAM ceza (eleme değil)
         mv = float(m.get("vram_gb") or 0)
         if mv > vram_gb + 0.5:
-            s -= 30 + (mv - vram_gb) * 5  # taşma cezası
+            s -= 5 + (mv - vram_gb) * 2
             m["_uyari"] = f"vram_asimi({mv}G>{vram_gb}G, CPU offload olası)"
         # hız / maliyet
         s += float((olc or {}).get("tok_sn") or m.get("hiz_tok_sn") or 0) / 20
@@ -112,7 +187,7 @@ def yonlendir(
         return s
 
     adaylar.sort(key=skor, reverse=True)
-    secilen = adaylar[0] if adaylar else {"ad": "qwen2.5:7b", "saglayici": "ollama"}
+    secilen = adaylar[0] if adaylar else {"ad": "", "saglayici": "ollama"}
     return {
         "model": secilen["ad"],
         "saglayici": secilen.get("saglayici", "ollama"),
@@ -132,6 +207,8 @@ def yukselt_aday(
 ) -> dict | None:
     """Bir üst seviye model öner. profil: sadece_yerel | yerel_buyuk_izinli | bulut_izinli."""
     katalog = katalog or katalog_yukle()
+    if kurulu is None:
+        kurulu = kurulu_modeller()
     seviye_map = {m["ad"]: int(m.get("seviye") or 0) for m in katalog}
     cur = seviye_map.get(mevcut_model, 0)
     hedef = max(cur + 1, min_seviye)
@@ -142,6 +219,12 @@ def yukselt_aday(
             continue
         if kurulu is not None and m["ad"] not in kurulu and m.get("saglayici") == "ollama":
             continue
+        if m.get("saglayici") in (None, "ollama"):
+            size = float(m.get("vram_gb") or 0)
+            if size <= 0 or not hardware.model_can_load(
+                m["ad"], size, force_large=os.getenv("SUPER_AGENT_ESKALASYON") == "1"
+            )[0]:
+                continue
         if profil == "sadece_yerel" and m.get("saglayici") not in (None, "ollama"):
             continue
         if profil == "yerel_buyuk_izinli" and sev >= 2 and m.get("saglayici") not in (None, "ollama"):

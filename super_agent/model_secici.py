@@ -1,9 +1,9 @@
-"""Donanim-farkinda model secimi (4 GB VRAM / 16 GB RAM varsayilan).
+"""Donanım ve kurulu model envanterine göre model seçimi.
 
 Katmanlar:
-  - hafif (~7B, ~4-5 GB): varsayilan plan/exec
-  - agir (12B+): yalnizca 2 basarisiz deneme veya cok-bilesenli mimari
-Ayni anda iki agir model yuklenmez; is bitince hafif modele donulur.
+ - hafif (~7B): varsayılan plan/exec
+ - ağır (12B): tekrar eden doğrulama hatasında, RAM/VRAM'e sığıyorsa yükseltme
+Modeller kurulu değilse otomatik indirilmez.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import re
 from typing import Iterable
 
 from . import config as cfg
+from . import hardware
 from .llm import model_var_mi
 
 # Tahmini VRAM (GB) — grok/ollama etiketlerinden kabaca
@@ -24,26 +25,25 @@ _MODEL_VRAM_GB = {
     "qwen2.5:latest": 4.7,
     "gemma4:12b-it-qat": 7.2,
     "gemma4:12b": 8.0,
-    "gemma4-claude:latest": 7.5,
-    "claude-coder:latest": 7.5,
+    "gemma4-claude:latest": 8.0,
+    "claude-coder:latest": 8.0,
+    "frob/ternary-bonsai-2.5:latest": 8.3,
 }
 
 _HAFI_PLAN = (
     "qwen2.5:7b", "qwen25-agent:latest", "qwen2.5:latest",
 )
 _HAFI_EXEC = (
-    "qwen2.5-coder:7b", "qwen2.5-coder:latest", "qwen2.5-coder-agent:latest",
+    "qwen2.5-coder-agent:latest", "qwen2.5-coder:7b", "qwen2.5-coder:latest",
     "qwen2.5:7b",
 )
 _AGIR = (
-    "gemma4-claude:latest", "claude-coder:latest",
-    "gemma4:12b-it-qat", "gemma4:12b",
+    "gemma4:12b-it-qat", "claude-coder:latest",
+    "gemma4-claude:latest", "gemma4:12b", "frob/ternary-bonsai-2.5:latest",
 )
 
 VRAM_LIMIT_GB = float(os.getenv("SUPER_AGENT_VRAM_GB", "4.0"))
-# 4 GB kartta 12B model riskli; eskalasyon varsayilan KAPALI, acikca acilmali
-ESKALASYON_IZIN = os.getenv("SUPER_AGENT_ESKALASYON", "0") == "1"
-AGIR_ESIK_GB = float(os.getenv("SUPER_AGENT_AGIR_ESIK_GB", "6.0"))
+_ESKALASYON_ENV = os.getenv("SUPER_AGENT_ESKALASYON")
 
 
 def _vram_tahmini(ad: str) -> float:
@@ -64,17 +64,30 @@ def _vram_tahmini(ad: str) -> float:
     return 5.0
 
 
-def _ilk_mevcut(adaylar: Iterable[str], vram_limit: float | None = None) -> str | None:
-    lim = VRAM_LIMIT_GB if vram_limit is None else vram_limit
+def _ilk_mevcut(adaylar: Iterable[str]) -> str | None:
     for ad in adaylar:
         if not ad:
-            continue
-        if _vram_tahmini(ad) > lim + 0.3 and lim < AGIR_ESIK_GB:
-            # 4 GB kartta 12B'yi varsayilan aday listesinden ele
             continue
         if model_var_mi(ad):
             return ad
     return None
+
+
+def _agir_model_yuklenebilir(ad: str, force_large: bool = False) -> bool:
+    if not model_var_mi(ad):
+        return False
+    return hardware.model_can_load(ad, _MODEL_VRAM_GB.get(ad), force_large=force_large)[0]
+
+
+def _eskalasyon_aktif() -> bool:
+    if _ESKALASYON_ENV == "0":
+        return False
+    if _ESKALASYON_ENV == "1":
+        return True
+    return any(_agir_model_yuklenebilir(ad) for ad in _AGIR)
+
+
+ESKALASYON_IZIN = _eskalasyon_aktif()
 
 
 def varsayilan_plan_model() -> str:
@@ -92,20 +105,19 @@ def varsayilan_exec_model() -> str:
 
 
 def eskalasyon_model(rol: str = "exec") -> str | None:
-    """Agir model; VRAM yetmiyorsa veya ESKALASYON_IZIN yoksa None.
-
-    4 GB kartta varsayilan None (kullanici SUPER_AGENT_ESKALASYON=1 ile acar).
-    """
-    if not ESKALASYON_IZIN and VRAM_LIMIT_GB < AGIR_ESIK_GB:
+    """Kurulu ve RAM/VRAM bütçesine sığan ağır modeli seç."""
+    if not _eskalasyon_aktif():
         return None
+    force_large = _ESKALASYON_ENV == "1"
     env = os.getenv(
         "SUPER_AGENT_PLANNER_ESCALATION" if rol == "plan" else "SUPER_AGENT_EXECUTOR_ESCALATION"
     )
     adaylar = [env] if env else []
     adaylar.extend(_AGIR)
-    # Agir model icin limiti yukselt (kullanici bilerek acti)
-    lim = max(VRAM_LIMIT_GB, AGIR_ESIK_GB + 2)
-    return _ilk_mevcut([a for a in adaylar if a], vram_limit=lim)
+    for ad in adaylar:
+        if ad and _agir_model_yuklenebilir(ad, force_large=force_large):
+            return ad
+    return None
 
 
 def gorev_agirligi(istek: str, hata_tekrar: int = 0) -> str:
@@ -160,14 +172,12 @@ def baslangic_modelleri_ayarla(istek: str = "") -> None:
 
 
 def guvenli_yukselt(rol: str, hedef: str | None, etiket: str) -> str | None:
-    """Yalnizca model kurulu ve VRAM politikasi uygunsa yukselt; aksi halde None."""
+    """Yalnızca kurulu ve RAM/VRAM bütçesine sığan modele yükselt."""
     if not hedef:
         # varsayilan eskalasyon listesinden sec
         hedef = eskalasyon_model("plan" if rol == "PLANNER_MODEL" else "exec")
-    if not hedef:
+    if not hedef or not _eskalasyon_aktif():
         return None
-    if not model_var_mi(hedef):
-        return None
-    if _vram_tahmini(hedef) > VRAM_LIMIT_GB + 0.5 and not ESKALASYON_IZIN:
+    if not _agir_model_yuklenebilir(hedef, force_large=_ESKALASYON_ENV == "1"):
         return None
     return hedef

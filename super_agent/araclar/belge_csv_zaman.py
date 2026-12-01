@@ -55,3 +55,31 @@ def zamanlama_olustur(ad: str, ifade: str, script_yolu: str, onaylandi: bool = F
 def zamanlama_sil(ad: str) -> str:
     from ..zamanlama import zamanlama_sil_plan
     return json.dumps(zamanlama_sil_plan(ad), ensure_ascii=False)
+
+
+@arac("Yerel, tek seferlik hatırlatıcı kaydeder. ISO zaman kullan; kayıt kalıcıdır ve agent açıkken bildirilir.",
+      grup="sistem", anahtar=("hatırlat", "hatirlat", "reminder", "remind"),
+      parametreler={"mesaj": "Hatırlatıcı metni", "zaman": "ISO tarih/saat, ör. 2026-06-18T09:30"})
+def hatirlatici_ekle(mesaj: str, zaman: str) -> str:
+    from ..reminders import add_reminder
+    try:
+        result = add_reminder(mesaj, zaman)
+    except ValueError as exc:
+        return json.dumps({"hata": str(exc)}, ensure_ascii=False)
+    result["teslimat"] = "Agent açıkken masaüstü bildirimi veya terminal mesajı."
+    return json.dumps(result, ensure_ascii=False)
+
+
+@arac("Kaydedilmiş hatırlatıcıları listeler.", grup="sistem",
+      anahtar=("hatırlatıcılar", "hatirlat", "reminders", "reminder"))
+def hatirlatici_listele() -> str:
+    from ..reminders import list_reminders
+    return json.dumps({"hatirlaticilar": list_reminders()}, ensure_ascii=False)
+
+
+@arac("Hatırlatıcıyı kimliğiyle siler.", grup="sistem",
+      anahtar=("hatırlatıcı sil", "hatirlatici sil", "delete reminder"),
+      parametreler={"hatirlatici_id": "Listeden alınan kimlik"})
+def hatirlatici_sil(hatirlatici_id: int) -> str:
+    from ..reminders import delete_reminder
+    return json.dumps({"silindi": delete_reminder(hatirlatici_id), "id": hatirlatici_id}, ensure_ascii=False)

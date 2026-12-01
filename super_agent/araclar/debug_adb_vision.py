@@ -11,7 +11,8 @@ import time
 from pathlib import Path
 
 from ..registry import arac
-from .. import config
+from .. import config, hardware
+from ..llm import kurulu_modeller
 
 try:
     import urllib.request
@@ -317,33 +318,43 @@ def adb_apk_yukle_ve_test(apk_yolu: str, paket: str = "", aktivite: str = "") ->
 
 def _vision_model_sec() -> str:
     override = getattr(config, "VISION_MODEL", "") or os.getenv("SUPER_AGENT_VISION_MODEL", "")
-    if override:
-        return override
     oncelik = [
         "gemma4:12b-it-qat", "gemma4:12b", "gemma4-claude:latest",
         "llava", "llava:latest", "bakllava", "minicpm-v",
     ]
-    try:
-        import urllib.request
-        req = urllib.request.Request("http://localhost:11434/api/tags", method="GET")
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        isimler = {m.get("name", "") for m in data.get("models", [])}
-        for ad in oncelik:
-            if ad in isimler:
-                return ad
-            # tag'siz eşleşme
-            for mevcut in isimler:
-                if mevcut.split(":")[0] == ad.split(":")[0] and "llava" in mevcut or ad.split(":")[0] in mevcut:
-                    if ad.split(":")[0] in mevcut:
-                        return mevcut
-        # herhangi llava/vision
-        for mevcut in isimler:
-            if any(k in mevcut.lower() for k in ("llava", "vision", "minicpm-v", "bakllava", "gemma4")):
-                return mevcut
-    except Exception:
-        pass
-    return oncelik[0]
+    installed = kurulu_modeller(yenile=True)
+    if installed is None:
+        raise RuntimeError("Ollama model envanteri okunamadı; vision modeli güvenle seçilemiyor.")
+
+    if override:
+        candidates = [override] if override in installed else sorted(
+            name for name in installed if ":" not in override and name.split(":")[0] == override
+        )
+        if not candidates:
+            raise ValueError(f"Yapılandırılan vision modeli kurulu değil: {override}")
+    else:
+        candidates = []
+        for preferred in oncelik:
+            matches = sorted(
+                name for name in installed
+                if name == preferred or name.split(":")[0] == preferred.split(":")[0]
+            )
+            candidates.extend(name for name in matches if name not in candidates)
+        candidates.extend(
+            name for name in sorted(installed)
+            if any(token in name.lower() for token in ("llava", "vision", "minicpm-v", "bakllava", "gemma4"))
+            and name not in candidates
+        )
+
+    device = hardware.snapshot(refresh=True)
+    force_large = os.getenv("SUPER_AGENT_ESKALASYON") == "1"
+    for model in candidates:
+        size = hardware.model_size_gb(model)
+        if size and hardware.model_can_load(
+            model, size, force_large=force_large, hardware=device
+        )[0]:
+            return model
+    raise RuntimeError("Kurulu vision modellerinden hiçbiri mevcut RAM/VRAM bütçesine sığmıyor.")
 
 
 def _resim_b64(yol_veya_url: str) -> tuple[str | None, str | None]:
@@ -369,17 +380,28 @@ def resim_analiz_et(kaynak: str, soru: str = "") -> str:
     b64, err = _resim_b64(kaynak)
     if err:
         return json.dumps({"hata": err}, ensure_ascii=False)
-    model = _vision_model_sec()
+    try:
+        model = _vision_model_sec()
+    except (RuntimeError, ValueError) as exc:
+        return json.dumps({"hata": str(exc)}, ensure_ascii=False)
     prompt = soru or (
         "Bu görseli analiz et. Metinleri (OCR), UI bileşenlerini, hata mesajlarını, "
         "buton/alan konumlarını (yaklaşık x,y veya bölge) ve yerleşimi Türkçe özetle."
     )
+    agir = (
+        model in {config.PLANNER_ESCALATION, config.EXECUTOR_ESCALATION}
+        or model.startswith(("gemma4", "claude-coder"))
+    )
+    ctx = min(config.NUM_CTX, config.ESCALATION_NUM_CTX) if agir else config.NUM_CTX
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt, "images": [b64]}],
         "stream": False,
-        "options": {"temperature": 0.2, "num_predict": 1200},
+        "keep_alive": config.ESCALATION_KEEP_ALIVE if agir else config.KEEP_ALIVE,
+        "options": {"temperature": 0.2, "num_predict": 1200, "num_ctx": ctx},
     }
+    if model.startswith("gemma4") or model in {"gemma4-claude:latest", "claude-coder:latest"}:
+        body["think"] = config.OLLAMA_THINKING
     try:
         req = urllib.request.Request(
             getattr(config, "OLLAMA_URL", "http://localhost:11434/api/chat"),

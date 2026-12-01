@@ -196,16 +196,22 @@ def ollama_chat(model: str, messages: list, tools: list | None = None, temperatu
     mesajlar = _mesajlari_temizle(messages)
     tahmin = num_predict or config.NUM_PREDICT
     gerekli = _tahmini_token(mesajlar, tools) + tahmin + 256
-    ctx = min(max(config.NUM_CTX, ((gerekli + 1023) // 1024) * 1024), max(config.NUM_CTX, config.NUM_CTX_MAKS))
+    agir_modeller = {getattr(config, "PLANNER_ESCALATION", ""), getattr(config, "EXECUTOR_ESCALATION", "")}
+    agir = model in agir_modeller
+    ctx_sinir = min(config.NUM_CTX_MAKS, config.ESCALATION_NUM_CTX) if agir else config.NUM_CTX_MAKS
+    ctx_baslangic = min(config.NUM_CTX, ctx_sinir)
+    ctx = min(max(ctx_baslangic, ((gerekli + 1023) // 1024) * 1024), ctx_sinir)
 
     def _payload(msgs, arac):
         p = {
             "model": model,
             "messages": msgs,
             "stream": False,
-            "keep_alive": config.KEEP_ALIVE,
+            "keep_alive": config.ESCALATION_KEEP_ALIVE if agir else config.KEEP_ALIVE,
             "options": {"temperature": temperature, "num_ctx": ctx, "num_predict": tahmin},
         }
+        if model.startswith("gemma4") or model in {"gemma4-claude:latest", "claude-coder:latest"}:
+            p["think"] = config.OLLAMA_THINKING
         if arac:
             p["tools"] = arac
         if json_modu and not arac:
@@ -274,12 +280,11 @@ def ollama_chat(model: str, messages: list, tools: list | None = None, temperatu
 
 
 def thinking_log(msg: dict) -> str:
-    """Kullanıcıya gösterilecek düşünce bloğu metni."""
+    """Return a safe progress status without exposing private chain-of-thought."""
     th = (msg or {}).get("thinking")
     model = (msg or {}).get("_model") or "?"
-    if th and str(th).strip():
-        body = " ".join(str(th).split())
-        if len(body) > 1200:
-            body = body[:1200] + "…"
-        return f"[DÜŞÜNCE / THINKING | model={model}]\n{body}"
-    return f"[DÜŞÜNCE / THINKING | model={model}]: Bu model/adım için aktif düşünce çıktısı üretilmedi."
+    calls = len((msg or {}).get("tool_calls") or [])
+    durum = "iç muhakeme gizli" if th and str(th).strip() else "yanıt hazırlanıyor"
+    if calls:
+        durum += f"; {calls} araç çağrısı"
+    return f"[MODEL DURUMU | model={model}] {durum}. Plan, araç adımları ve doğrulama sonucu görünür."

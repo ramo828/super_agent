@@ -1,8 +1,76 @@
 [
-  {"ad": "qwen2.5:7b", "saglayici": "ollama", "seviye": 0, "ctx": 8192, "arac_destegi": true,
-   "diller": ["tr", "en"], "guclu_yonler": ["plan", "ozet", "json", "denetim"], "vram_gb": 5, "maliyet": 0, "olculen": {}},
-  {"ad": "qwen2.5-coder:7b", "saglayici": "ollama", "seviye": 0, "ctx": 8192, "arac_destegi": true,
-   "diller": ["tr", "en"], "guclu_yonler": ["kod"], "vram_gb": 5, "maliyet": 0, "olculen": {}},
-  {"ad": "llama3.1:8b", "saglayici": "ollama", "seviye": 0, "ctx": 8192, "arac_destegi": true,
-   "diller": ["en"], "guclu_yonler": ["uzun_yazim", "ozet"], "vram_gb": 6, "maliyet": 0, "olculen": {}}
+  {
+    "ad": "qwen2.5:7b",
+    "saglayici": "ollama",
+    "seviye": 0,
+    "ctx": 8192,
+    "arac_destegi": true,
+    "diller": ["tr", "en"],
+    "guclu_yonler": ["plan", "ozet", "json", "denetim"],
+    "vram_gb": 4.7,
+    "maliyet": 0,
+    "olculen": {
+      "kod_skoru": 100,
+      "talimat_skoru": 100,
+      "ornek_sayisi": 2,
+      "not": "Tek kod ve tek talimat mini-benchmark testi."
+    }
+  },
+  {
+    "ad": "qwen2.5-coder:7b",
+    "saglayici": "ollama",
+    "seviye": 0,
+    "ctx": 8192,
+    "arac_destegi": true,
+    "diller": ["tr", "en"],
+    "guclu_yonler": ["kod"],
+    "vram_gb": 4.7,
+    "maliyet": 0,
+    "olculen": {
+      "kod_skoru": 100,
+      "talimat_skoru": 100,
+      "ornek_sayisi": 2,
+      "not": "Tek kod ve tek talimat mini-benchmark testi."
+    }
+  },
+  {
+    "ad": "qwen2.5-coder-agent:latest",
+    "saglayici": "ollama",
+    "seviye": 0,
+    "ctx": 8192,
+    "arac_destegi": true,
+    "diller": ["tr", "en"],
+    "guclu_yonler": ["kod", "plan", "json"],
+    "vram_gb": 4.7,
+    "maliyet": 0,
+    "olculen": {
+      "kod_skoru": 100,
+      "talimat_skoru": 100,
+      "mantik_skoru": 100,
+      "arac_skoru": 100,
+      "ornek_sayisi": 7,
+      "toplam_sure_sn": 50.4,
+      "not": "3 kod, 3 mantık, 1 araç çağrısı testi; mini-benchmark, genel doğruluk garantisi değildir."
+    }
+  },
+  {
+    "ad": "gemma4:12b-it-qat",
+    "saglayici": "ollama",
+    "seviye": 1,
+    "ctx": 6144,
+    "arac_destegi": true,
+    "diller": ["tr", "en"],
+    "guclu_yonler": ["kod", "plan", "json", "denetim", "vizyon", "ozet"],
+    "vram_gb": 7.2,
+    "maliyet": 0,
+    "olculen": {
+      "kod_skoru": 100,
+      "talimat_skoru": 100,
+      "mantik_skoru": 100,
+      "arac_skoru": 100,
+      "ornek_sayisi": 7,
+      "toplam_sure_sn": 107.2,
+      "not": "3 kod, 3 mantık, 1 araç çağrısı testi; mini-benchmark, genel doğruluk garantisi değildir. Düşünme çıktısı kapalı."
+    }
+  }
 ]

@@ -10,6 +10,7 @@
 - Bilinmeyen araçta en yakın gerçek araç önerilir; LLM hatası adımı çökertmez, başarısız adım olarak döner.
 - Özet modelin laflarından değil gerçek araç sonuçlarından üretilir.
 """
+import ast
 import difflib
 import hashlib
 import inspect
@@ -46,6 +47,14 @@ def _yapilandirilmis_ozet(ad: str, sonuc_metin: str) -> str:
                     parcalar.append(f"hata0={h0.get('dosya')}:{h0.get('satir')} {h0.get('hata_mesaji') or h0.get('mesaj')}")
             if "yazilan" in data:
                 parcalar.append("yazilan=" + ",".join(map(str, data["yazilan"][:6])))
+            if isinstance(data.get("sonuclar"), list):
+                for item in data["sonuclar"][:3]:
+                    if isinstance(item, dict):
+                        parcalar.append(
+                            "sonuc=" + " | ".join(
+                                str(item.get(k) or "")[:180] for k in ("baslik", "url", "ozet")
+                            )
+                        )
             return " ".join(str(x) for x in parcalar)[:500]
     except Exception:
         pass
@@ -57,6 +66,14 @@ def _yapilandirilmis_ozet(ad: str, sonuc_metin: str) -> str:
         parcalar.append("satirlar=" + ",".join(list(dict.fromkeys(hatalar))[:6]))
     parcalar.append(s[:200].replace("\n", " "))
     return " ".join(parcalar)[:500]
+
+
+def _adim_ciktisi_uret(metin: str, sonuclar: list[str]) -> str:
+    yanit = (metin or "").strip()
+    kanit = " | ".join(sonuclar[-4:])
+    if yanit:
+        return (yanit + (f"\nAraç kanıtı: {kanit}" if kanit else ""))[:1200]
+    return (kanit or "Adım tamamlandı.")[:700]
 
 
 def _cagri_imza(ad: str, args: dict) -> str:
@@ -161,7 +178,7 @@ def _arac_args_normalle(ad: str, args: dict) -> dict:
     return _arac_args_normalle_ayrintili(ad, args)[0]
 
 
-def _arac_basarili(sonuc) -> bool:
+def _arac_basarili(sonuc, ad: str | None = None) -> bool:
     if sonuc is None:
         return False
     s = sonuc if isinstance(sonuc, str) else str(sonuc)
@@ -169,6 +186,8 @@ def _arac_basarili(sonuc) -> bool:
         data = json.loads(s)
         if isinstance(data, dict):
             if data.get("hata") or data.get("basarili") is False or data.get("dogrulandi") is False:
+                return False
+            if ad == "web_ara" and not data.get("sonuclar"):
                 return False
             if "cikis_kodu" in data and data["cikis_kodu"] not in (0, "0", None):
                 return False
@@ -208,7 +227,12 @@ def _planlanan_dosya_yolu(aciklama: str, kok: str | None) -> str | None:
         return None
     eslesme = re.search(r"\bdosya_yaz\s*[: ]+[`'\"]?([^\s`'\";,]+)", aciklama, re.I)
     if not eslesme:
-        return None
+        eslesme = re.search(
+            r"(?:^|[\s`'\"(])([A-Za-z_][\w./-]*\.[A-Za-z0-9]{1,6})(?=$|[\s`'\"),:])",
+            aciklama,
+        )
+        if not eslesme:
+            return None
     try:
         return _kok_yolu(eslesme.group(1).rstrip("."), kok)
     except ValueError:
@@ -261,6 +285,10 @@ def _sistem_prompt(spec: dict | None, kok: str | None, kod: bool, arastirma: boo
             "- HTTP doğrulama: önce http_istek_stdlib; özel başlık/TLS/çok parçalı için curl.\n"
             "- Etkileşimli konsol (nc, REPL): surec_baslat(etkilesimli=True) + surec_girdi_gonder.\n"
             "- Hedef dosya zaten varsa ve küçük değişiklik gerekiyorsa metin_degistir kullan.\n"
+            "- İstek test isterse testleri uygulama kaynak dosyasına gömme; yalnızca test adımında ayrı test dosyası yaz.\n"
+            "- Kısa, bitecek komutlar (test, derleme, tek seferlik script) için komut_calistir kullan. "
+            "surec_baslat yalnızca sunucu/izleme/uzun ömürlü süreç içindir; gerçek surec_id dönmeden "
+            "surec_log/surec_durdur çağırma, yer tutucu ID uydurma.\n"
             "- Spec/kısıtlarda yasaklanan yığın (ör. PyQt) kullanılmaz.\n"
         )
     if arastirma:
@@ -269,6 +297,69 @@ def _sistem_prompt(spec: dict | None, kok: str | None, kod: bool, arastirma: boo
         p.append("PDF ADIMI: pdf_olustur bir kez; içerik önceki özetlerden, konuya kilitli.\n")
     p.append("- Aynı çağrıyı tekrarlama. İş bitince kısa Türkçe özet yaz.\n")
     return "\n".join(p)
+
+
+def _eval_exec_yasak(gorev: str) -> bool:
+    if not re.search(r"\b(eval|exec)\b", gorev, re.I):
+        return False
+    return bool(re.search(
+        r"\b(?:kullanma|kullanmayin|yasak|avoid|forbid|never|don't|do not)\b",
+        gorev,
+        re.I,
+    ))
+
+
+def _dinamik_yurutme_var(kod_metni: str) -> bool:
+    try:
+        agac = ast.parse(kod_metni)
+    except SyntaxError:
+        return False
+    return any(
+        isinstance(node, ast.Name) and node.id in {"eval", "exec"}
+        or isinstance(node, ast.Attribute) and node.attr in {"eval", "exec"}
+        for node in ast.walk(agac)
+    )
+
+
+def _test_kodu_var(kod_metni: str) -> bool:
+    try:
+        agac = ast.parse(kod_metni)
+    except SyntaxError:
+        return False
+    for node in ast.walk(agac):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [alias.name for alias in node.names]
+            if any(name == "unittest" or name == "pytest" or name.startswith("unittest.") for name in names):
+                return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            return True
+        if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            return True
+    return False
+
+
+def _test_dosyasi_mi(path: str) -> bool:
+    return bool(re.search(
+        r"(?:^|[/\\])(?:test[_-][^/\\]+|[^/\\]+[_-]test)\.py$",
+        path,
+        re.I,
+    ))
+
+
+def _uzun_surec_adimi(aciklama: str) -> bool:
+    return bool(re.search(
+        r"\b(?:surec_baslat|surec_log|surec_durdur|süreç başlat|süreç log|sunucu|server|"
+        r"uvicorn|http\.server|npm\s+start|tail\s+-f|tcpdump|airodump|izle|yakala|dinle|"
+        r"monitor|watch|arka\s+planda|long[- ]running)\b",
+        aciklama,
+        re.I,
+    ))
+
+
+def _arastirma_araci_izinli_mi(ad: str) -> bool:
+    return ad in {
+        "web_ara", "web_getir", "ogren", "dosya_oku", "dokuman_tara", "http_istek_stdlib",
+    }
 
 
 def adimi_uygula(
@@ -290,7 +381,7 @@ def adimi_uygula(
         yasak_pdf_adim = True
     else:
         yasak_pdf_adim = False
-    zorunlu_arac = kod and not arastirma
+    zorunlu_arac = (kod and not arastirma) or arastirma
 
     sistem = {"role": "system", "content": _sistem_prompt(spec, kok, kod, arastirma, pdf_final)}
     context = "\n".join(onceki_sonuclar[-8:])
@@ -299,6 +390,8 @@ def adimi_uygula(
         user_content = f"Kullanıcının tam isteği:\n{gorev[:2000]}\n\n{user_content}"
         if _harici_bagimlilik_yasak(gorev):
             user_content += "\nKATI KISIT: Harici paket/bağımlılık ekleme veya kurma; yalnızca standart kütüphaneyi kullan.\n"
+        if _eval_exec_yasak(gorev):
+            user_content += "\nGÜVENLİK KISITI: eval/exec veya eşdeğer dinamik kod çalıştırma kullanma; güvenli ayrıştırıcı yaz.\n"
         if re.search(r"\b(?:cli|komut\s+satırı|command[- ]line)\b", gorev, re.I):
             user_content += (
                 "\nCLI KISITI: Gerçek bir komut satırı arayüzü oluştur; ekle/listele/sil gibi komutlar "
@@ -314,7 +407,9 @@ def adimi_uygula(
             )
         if re.search(r"\b(?:unittest|pytest|unit\s+tests?)\b|test\w*\s+(?:yaz|oluştur|olustur)", gorev, re.I):
             user_content += (
-                "TEST KISITI: Testler gerçek uygulama fonksiyonlarını veya CLI'ı çağırmalı; "
+                "TEST KISITI: Uygulama kodu ve test kodu ayrı dosyalarda olmalı. "
+                "Yalnızca hedef dosya adı test_*.py veya *_test.py ise test kodu yaz; "
+                "aksi halde yalnızca uygulama kodunu yaz. Testler gerçek fonksiyonları veya CLI'ı çağırmalı; "
                 "kalıcı veri dosyası için geçici dizin kullanmalı ve istenen CRUD/validasyon davranışlarını kapsamalı.\n"
             )
     if context:
@@ -342,11 +437,19 @@ def adimi_uygula(
     mesajlar = [sistem, {"role": "user", "content": user_content}]
     ekstra = ("web",) if (spec or {}).get("internet_arama", "yok") != "yok" else ()
     secili_araclar = araclari_sec(aciklama, TOOLS, GRUP_HARITASI, ekstra_gruplar=ekstra)
+    if not _uzun_surec_adimi(aciklama):
+        surec_araclari = {"surec_baslat", "surec_log", "surec_durum", "surec_durdur", "surec_girdi_gonder"}
+        secili_araclar = [
+            sema for sema in secili_araclar
+            if sema.get("function", {}).get("name") not in surec_araclari
+        ]
 
     def _filtre(semalar):
         out = []
         for s in semalar:
             ad = s.get("function", {}).get("name") or ""
+            if arastirma and not _arastirma_araci_izinli_mi(ad):
+                continue
             if (arastirma or yasak_pdf_adim) and ad == "pdf_olustur":
                 continue
             if ad.startswith("tarayici_") and (arastirma or not form_ok or pdf_final):
@@ -363,10 +466,13 @@ def adimi_uygula(
     yasak = set()
     if arastirma or yasak_pdf_adim:
         yasak.add("pdf_olustur")
+    if arastirma:
+        yasak.update(ad for ad in TOOL_MAP if not _arastirma_araci_izinli_mi(ad))
     if arastirma or not form_ok:
         yasak |= {n for n in TOOL_MAP if n.startswith("tarayici_")}
 
     cagri_sayaci: dict[str, int] = {}
+    research_invalid_calls = 0
     son_sonuclar: list[str] = []
     arac_sayisi = basarili_arac = 0
     pdf_cagrildi = False
@@ -380,8 +486,7 @@ def adimi_uygula(
     ARAC_DUVAR_SN = int(getattr(cfg, "ARAC_DUVAR_SN", 120))
 
     def ozet_uret(metin: str) -> str:
-        parca = son_sonuclar[-4:]
-        return (" | ".join(parca) if parca else (metin.strip() or "Adım tamamlandı."))[:700]
+        return _adim_ciktisi_uret(metin, son_sonuclar)
 
     def _temizle_surecler():
         try:
@@ -445,10 +550,20 @@ def adimi_uygula(
             return ozet_uret(content), True
 
         gercek, tekrar_var = [], False
+        yasak_arac_cagrisi = False
         for call in tool_calls:
             fn = call.get("function", {})
             ad = fn.get("name") or ""
             if ad in yasak:
+                if arastirma:
+                    yasak_arac_cagrisi = True
+                    research_invalid_calls += 1
+                    sonuc = json.dumps({
+                        "hata": f"Araştırma fazında {ad} aracı yasak. Yalnızca web araştırma araçlarını kullan."
+                    }, ensure_ascii=False)
+                    mesajlar.append({"role": "tool", "content": sonuc, "tool_name": ad})
+                    if research_invalid_calls >= 3:
+                        return "Araştırma durduruldu: model izin verilmeyen aracı tekrar çağırdı.", False
                 continue
             args = fn.get("arguments") or {}
             if isinstance(args, str):
@@ -507,6 +622,8 @@ def adimi_uygula(
             gercek.append((ad, args, atilan))
 
         if not gercek:
+            if yasak_arac_cagrisi:
+                continue
             return (content.strip() or "Adım tamam (yasak araçlar atlandı)."), basarili_arac > 0 or not zorunlu_arac
 
         for ad, args, atilan in gercek:
@@ -567,6 +684,20 @@ def adimi_uygula(
                 and yazilan_yol
                 and str(Path(str(yazilan_yol)).resolve()) != planlanan_dosya
             )
+            yeni_kod = str(args.get("icerik") or args.get("yeni") or "")
+            yasak_dinamik_kod = (
+                _eval_exec_yasak(gorev)
+                and ad in {"dosya_yaz", "metin_degistir"}
+                and Path(str(yazilan_yol or "")).suffix.lower() == ".py"
+                and _dinamik_yurutme_var(yeni_kod)
+            )
+            test_kodu_yanlis_dosyada = (
+                ad in {"dosya_yaz", "metin_degistir"}
+                and re.search(r"\b(?:unittest|pytest|unit\s+tests?)\b|test\w*\s+(?:yaz|oluştur|olustur)", gorev, re.I)
+                and Path(str(yazilan_yol or "")).suffix.lower() == ".py"
+                and not _test_dosyasi_mi(str(yazilan_yol or ""))
+                and _test_kodu_var(yeni_kod)
+            )
             bagimlilik_kurulumu = (
                 _harici_bagimlilik_yasak(gorev)
                 and ad in {"komut_calistir", "surec_baslat"}
@@ -575,6 +706,14 @@ def adimi_uygula(
             if kapsam_disi_yazma:
                 sonuc = json.dumps({
                     "hata": f"Plan dışı dosya değişikliği reddedildi; bu adım yalnızca {Path(planlanan_dosya).name} dosyasını değiştirebilir."
+                }, ensure_ascii=False)
+            elif yasak_dinamik_kod:
+                sonuc = json.dumps({
+                    "hata": "Kullanıcı eval/exec kullanımını yasakladı; dosya yazılmadı. Güvenli bir ayrıştırıcı kullan."
+                }, ensure_ascii=False)
+            elif test_kodu_yanlis_dosyada:
+                sonuc = json.dumps({
+                    "hata": "Test kodu uygulama dosyasına yazılamaz; bu adımın hedef dosyasına yalnızca uygulama kodu yaz."
                 }, ensure_ascii=False)
             elif bagimlilik_kurulumu:
                 sonuc = json.dumps({
@@ -621,7 +760,7 @@ def adimi_uygula(
                 pass
 
             anahtar = _hedef_anahtar(ad, args)
-            if _arac_basarili(sonuc):
+            if _arac_basarili(sonuc, ad):
                 basarili_arac += 1
                 if ad == "komut_calistir":
                     cozulmemis = {k: v for k, v in cozulmemis.items() if v["ad"] != "komut_calistir"}

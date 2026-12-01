@@ -2,26 +2,26 @@ from pathlib import Path
 import os
 
 # Merkezi sürüm — her düzenleme turunda artırılır. main.py banner ve README bunu kullanır.
-VERSION = "2.16.0"
+VERSION = "2.17.0"
 
 # Tüm dosya/klasör işlemlerinin kökü (kullanıcı açıkça farklı bir yol vermedikçe)
 PROJECT_ROOT = Path.cwd().resolve()
 
 OLLAMA_URL = os.getenv("SUPER_AGENT_OLLAMA_URL", "http://localhost:11434/api/chat")
 PLANNER_MODEL = os.getenv("SUPER_AGENT_PLANNER_MODEL", "qwen2.5:7b")
-EXECUTOR_MODEL = os.getenv("SUPER_AGENT_EXECUTOR_MODEL", "qwen2.5-coder:7b")
+EXECUTOR_MODEL = os.getenv("SUPER_AGENT_EXECUTOR_MODEL", "qwen2.5-coder-agent:latest")
 SYNTH_MODEL = os.getenv("SUPER_AGENT_SYNTH_MODEL", "")
 
-# Hata döngüsünde yükseltme (VRAM yetmezse yavaşlar ama plan/kod kalitesi artar).
-# Model kurulu değilse yükseltme sessizce atlanır (bkz. llm.model_var_mi).
-# 4GB VRAM: agir model varsayilan KAPALI (SUPER_AGENT_ESKALASYON=1 ile ac).
+# Hata döngüsünde yükseltme; yalnızca yerel olarak kurulu ve RAM/VRAM'e sığan model kullanılır.
 PLANNER_ESCALATION = os.getenv("SUPER_AGENT_PLANNER_ESCALATION", "gemma4:12b-it-qat")
 EXECUTOR_ESCALATION = os.getenv("SUPER_AGENT_EXECUTOR_ESCALATION", "gemma4:12b-it-qat")
-# 2.9.0: 12 -> 6. Aynı hata iki kez tekrarlanırsa ya da ortam eksikse zaten erken durur.
-MAX_FIX_LOOPS = int(os.getenv("SUPER_AGENT_MAX_FIX_LOOPS", "6"))
-ESCALATE_PLANNER_AFTER = int(os.getenv("SUPER_AGENT_ESCALATE_PLANNER_AFTER", "3"))
-ESCALATE_EXECUTOR_AFTER = int(os.getenv("SUPER_AGENT_ESCALATE_EXECUTOR_AFTER", "3"))
-# Aynı hata imzası bu kadar tekrarlanırsa döngü kesilir (yeni model denendikten sonra)
+ESCALATION_NUM_CTX = int(os.getenv("SUPER_AGENT_ESCALATION_NUM_CTX", "6144"))
+ESCALATION_KEEP_ALIVE = os.getenv("SUPER_AGENT_ESCALATION_KEEP_ALIVE", "2m")
+OLLAMA_THINKING = os.getenv("SUPER_AGENT_OLLAMA_THINKING", "0") == "1"
+MAX_FIX_LOOPS = int(os.getenv("SUPER_AGENT_MAX_FIX_LOOPS", "8"))
+ESCALATE_PLANNER_AFTER = int(os.getenv("SUPER_AGENT_ESCALATE_PLANNER_AFTER", "2"))
+ESCALATE_EXECUTOR_AFTER = int(os.getenv("SUPER_AGENT_ESCALATE_EXECUTOR_AFTER", "2"))
+# Aynı hata bu kadar kez görülürse döngü kesilir; önce uygun ağır model denenir.
 AYNI_HATA_LIMITI = int(os.getenv("SUPER_AGENT_AYNI_HATA_LIMITI", "3"))
 
 NO_PROXY = {"http": None, "https": None}
@@ -83,6 +83,7 @@ DOKUMAN_MAKS_SAYFA = 60
 DOKUMAN_MAKS_SURE = 300
 EKLENTI_KLASORU = Path("eklentiler")
 EKLENTI_KLASORU.mkdir(exist_ok=True, parents=True)
+SKILLS_DIR = Path(os.getenv("SUPER_AGENT_SKILLS_DIR", str(Path.home() / ".super_agent" / "skills"))).expanduser()
 
 CLI_RENK = os.getenv("SUPER_AGENT_CLI_RENK", "1") != "0"
 

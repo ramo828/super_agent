@@ -40,11 +40,15 @@ def _llm_fn_uret(rol: str = "yazar_uzun"):
     """yonlendirici + model_secici VRAM → gerçek ollama_chat sarmalayıcı."""
     try:
         from .yonlendirici import yonlendir
-        from .llm import ollama_chat, json_cikar
+        from .llm import ollama_chat, json_cikar, kurulu_modeller
         from . import model_secici
-        vram = float(getattr(model_secici, "VRAM_LIMIT_GB", 4.0) or 4.0)
-        sec = yonlendir(rol, vram_gb=vram)
-        model = sec.get("model") or "qwen2.5:7b"
+        from .hardware import snapshot
+        device = snapshot(refresh=True)
+        vram = float(device.vram_total_gb or getattr(model_secici, "VRAM_LIMIT_GB", 4.0) or 4.0)
+        sec = yonlendir(rol, kurulu=kurulu_modeller(), vram_gb=vram)
+        model = sec.get("model")
+        if not model:
+            raise LLMYok("Kurulu yerel modellerden hiçbiri mevcut bellek bütçesine sığmıyor.")
 
         def fn(sys_p: str, user_p: str, *, json_modu: bool = False):
             msg = ollama_chat(
