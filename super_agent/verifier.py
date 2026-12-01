@@ -15,6 +15,7 @@ import ast
 import json
 import re
 import shutil
+import sys
 from pathlib import Path
 
 from .ortam import arac_bul, hata_siniflandir, qt_durum, cmake_ortam_cakismasi, derleme_ortam_raporu
@@ -49,6 +50,69 @@ def kaynaklar(kok: Path, *uzantilar: str) -> list[Path]:
                 continue
             out.append(p)
     return out
+
+
+def _python_test_hatalari(test_dosyalari: list[Path], kaynak_dosyalari: list[Path]) -> list[str]:
+    kaynak_modulleri = {
+        p.stem for p in kaynak_dosyalari
+        if not (p.name.startswith("test_") or p.name.endswith("_test.py")) and p.stem != "__init__"
+    }
+    bulgular = []
+    for dosya in test_dosyalari:
+        try:
+            agac = ast.parse(dosya.read_text(encoding="utf-8", errors="replace"), filename=str(dosya))
+        except SyntaxError:
+            continue
+        dugumler = list(ast.walk(agac))
+        dogrulama_var = any(
+            isinstance(n, ast.Assert)
+            or isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr.startswith("assert")
+            for n in dugumler
+        )
+        if not dogrulama_var:
+            bulgular.append(f"{dosya.name}: testlerde assertion yok")
+            continue
+        importlar = set()
+        modul_adi = set()
+        sembol_adi = set()
+        for n in dugumler:
+            if isinstance(n, ast.Import):
+                for a in n.names:
+                    kok_modul = a.name.split(".")[0]
+                    importlar.add(kok_modul)
+                    if a.name.split(".")[-1] in kaynak_modulleri:
+                        modul_adi.add(a.asname or kok_modul)
+            elif isinstance(n, ast.ImportFrom) and n.module:
+                kok_modul = n.module.lstrip(".").split(".")[0]
+                importlar.add(kok_modul)
+                if n.module.lstrip(".").split(".")[-1] in kaynak_modulleri:
+                    sembol_adi.update(a.asname or a.name for a in n.names if a.name != "*")
+        subprocess_testi = "subprocess" in importlar and any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr in {"run", "Popen", "check_call", "check_output"}
+            for n in dugumler
+        )
+        def cagri_koku(dugum):
+            while isinstance(dugum, ast.Attribute):
+                dugum = dugum.value
+            return dugum.id if isinstance(dugum, ast.Name) else None
+
+        uygulama_cagrisi = any(
+            isinstance(n, ast.Call) and (
+                isinstance(n.func, ast.Name) and n.func.id in sembol_adi
+                or cagri_koku(n.func) in modul_adi
+            )
+            for n in dugumler
+        )
+        if not subprocess_testi and not (importlar & kaynak_modulleri):
+            beklenen = ", ".join(sorted(kaynak_modulleri)) or "uygulama modülü"
+            bulgular.append(
+                f"{dosya.name}: testler uygulama modülünü veya CLI'ı çalıştırmıyor "
+                f"(uygulama modüllerinden birini, ör. {beklenen}, import et veya CLI'ı subprocess ile çalıştır)"
+            )
+        elif not subprocess_testi and not uygulama_cagrisi:
+            bulgular.append(f"{dosya.name}: testler uygulama modülünü import ediyor ama fonksiyonlarını çağırmıyor")
+    return bulgular
 
 
 
@@ -247,14 +311,23 @@ def coklu_dil_dogrula(klasor: str | Path, derin: bool = True) -> dict:
 
     # Python (ast ile sözdizimi: yan etkisiz)
     if "python" in diller:
-        for f in kaynaklar(kok, ".py")[:60]:
+        py_dosyalar = kaynaklar(kok, ".py")
+        for f in py_dosyalar[:60]:
             try:
                 ast.parse(f.read_text(encoding="utf-8", errors="replace"), filename=str(f))
             except SyntaxError as e:
                 hata_parcalari.append(f"{f.relative_to(kok)}:{e.lineno}: SyntaxError: {e.msg}")
-        if derin and shutil.which("pytest") and (kaynaklar(kok, ".py") and any(
-                p.name.startswith("test_") or p.name.endswith("_test.py") for p in kaynaklar(kok, ".py"))):
-            add("pytest -q --tb=short 2>&1 | tail -50", ok_kodlari=(0, 5))
+        test_dosyalari = [
+            p for p in py_dosyalar
+            if p.name.startswith("test_") or p.name.endswith("_test.py")
+        ]
+        if test_dosyalari:
+            hata_parcalari.extend(_python_test_hatalari(test_dosyalari, py_dosyalar))
+            if derin:
+                if shutil.which("pytest"):
+                    add("pytest -q --tb=short 2>&1 | tail -50", ok_kodlari=(0, 5))
+                else:
+                    add(f'"{sys.executable}" -m unittest discover -v')
 
     # Node
     if "node" in diller:
@@ -376,13 +449,14 @@ def coklu_dil_dogrula(klasor: str | Path, derin: bool = True) -> dict:
         hata_parcalari.append("Proje dili tanınamadı veya dosya çok az.")
 
     # Anaconda/PATH vs sistem Qt cakismasi — kod hatasi degil, uyari
-    try:
-        cak = cmake_ortam_cakismasi()
-        for u in cak.get("uyarilar") or []:
-            if u not in uyarilar:
-                uyarilar.append(u)
-    except Exception:
-        pass
+    if (kok / "CMakeLists.txt").exists():
+        try:
+            cak = cmake_ortam_cakismasi()
+            for u in cak.get("uyarilar") or []:
+                if u not in uyarilar:
+                    uyarilar.append(u)
+        except Exception:
+            pass
 
         # Pixel/Pillow projelerinde PNG cikti zorunlu
     try:
@@ -390,13 +464,16 @@ def coklu_dil_dogrula(klasor: str | Path, derin: bool = True) -> dict:
             hata_parcalari.append(ph)
     except Exception:
         pass
-    hatalar = "\n\n".join(hata_parcalari)
-    if hata_parcalari:
+    if len(ogeler) == 0:
+        durum = "bos_proje"
+        hata_parcalari = ["Proje klasörü boş — hiç kaynak dosya yazılmamış."]
+    elif hata_parcalari:
         durum = "kod_hatasi"
     elif ortam_eksik:
         durum = "ortam_eksik"
     else:
         durum = "gecti"
+    hatalar = "\n\n".join(hata_parcalari)
     return {
         "basarili": durum == "gecti", "durum": durum, "proje": str(kok), "diller": diller, "komutlar": komutlar,
         "hatalar": hatalar, "ortam_eksik": ortam_eksik, "ortam_detay": ortam_detay, "uyarilar": uyarilar,
@@ -407,9 +484,21 @@ def coklu_dil_dogrula(klasor: str | Path, derin: bool = True) -> dict:
 
 def dogrula(proje_yolu: str | Path | None = None, derin: bool = True) -> dict:
     """Geriye dönük API: proje bul + çok dilli doğrula."""
-    kok = proje_kok_bul(str(proje_yolu) if proje_yolu else None)
+    if proje_yolu:
+        p = Path(proje_yolu)
+        if not p.exists() or not p.is_dir():
+            return {"basarili": False, "durum": "bos_proje", "proje": str(proje_yolu), "komutlar": [],
+                    "hatalar": "Proje klasörü bulunamadı veya boş.", "diller": [], "ortam_eksik": [],
+                    "ortam_detay": [], "uyarilar": [], "dosya_sayisi": 0}
+        # boş dizin
+        if not any(p.iterdir()):
+            return {"basarili": False, "durum": "bos_proje", "proje": str(p), "komutlar": [],
+                    "hatalar": "Proje klasörü boş — hiç kaynak dosya yazılmamış.", "diller": [],
+                    "ortam_eksik": [], "ortam_detay": [], "uyarilar": [], "dosya_sayisi": 0}
+        return coklu_dil_dogrula(p, derin=derin)
+    kok = proje_kok_bul(None)
     if not kok:
-        return {"basarili": False, "durum": "kod_hatasi", "proje": None, "komutlar": [], "hatalar": "Proje klasörü bulunamadı.",
+        return {"basarili": False, "durum": "bos_proje", "proje": None, "komutlar": [], "hatalar": "Proje klasörü bulunamadı veya boş.",
                 "diller": [], "ortam_eksik": [], "ortam_detay": [], "uyarilar": [], "dosya_sayisi": 0}
     return coklu_dil_dogrula(kok, derin=derin)
 

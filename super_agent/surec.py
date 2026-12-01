@@ -276,12 +276,17 @@ def surec_baslat(
             except Exception:
                 pass
             _kayit_yaz()
-            return _json({
-                "hata": f"Süreç hemen sonlandı (çıkış={rc})",
+            sonuc = {
+                "basarili": rc == 0,
                 "cikis_kodu": rc,
                 "log_sonu": log_son,
                 "komut": komut,
-            })
+            }
+            if rc == 0:
+                sonuc["bilgi"] = "Süreç başarıyla tamamlandı."
+            else:
+                sonuc["hata"] = f"Süreç hemen sonlandı (çıkış={rc})"
+            return _json(sonuc)
         return _json({
             "surec_id": sid,
             "pid": proc.pid,

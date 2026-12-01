@@ -1,16 +1,16 @@
-# Super Agent 2.14.0
+# Super Agent 2.16.0
 
 ```bash
 python -m super_agent
-python -m super_agent --resume <run_id>
+SUPER_AGENT_WORKSPACE=~/super_agent_projects python -m super_agent
 python3 tests/run_tests.py
 ```
 
-## 2.14 kritik
-- **K6:** LLM yoksa kitap BLOKE; şablon metin başarı sayılmaz.
-- **FakeLLM** yalnızca tests/; `kaynak: fake_llm` teslim edilemez.
-- **Resume** brief.json’u ezmez; `/devam` gerçekten çalıştırır.
-- **Denetim** tekrar/yer tutucu/şablon imzası → yazı kapısı.
-- Yönlendirici modeli gerçek LLM sarmalayıcısına bağlanır (Ollama ayaktaysa).
+## 2.16
+- `proje_adi_belirle`: açık ad / konu slug / yığın_özellik; "adi" stopword; çakışmada `_2`
+- Faz: kur/api → proje_yaz; kanıt/çalıştır → test_ve_debug; faz→araç kısıtı (`faz_arac.py`)
+- `plan_dogrula` + FastAPI yedek plan (venv, main.py, uvicorn, http kanıt)
+- `bos_proje` verifier durumu (boş klasör ≠ kod_hatasi)
+- WORKSPACE (`SUPER_AGENT_WORKSPACE`, varsayılan PROJECT_ROOT)
 
 Sürüm: `config.VERSION`

@@ -68,6 +68,11 @@ def _proje_adi(istek: str) -> str:
 
 # ---------------------------------------------------------------- plan temizleme
 _KOPYA_RE = re.compile(r"\b(kopyala|kopyalan|copy|taşı|tasi|move|mv|cp)\b", re.I)
+_GENEL_PROJE_ADIMI_RE = re.compile(
+    r"\b(?:proje(?:si)?|uygulama(?:sı)?|project|application)\s+"
+    r"(?:oluştur\w*|olustur\w*|yaz\w*|hazırla\w*|hazirla\w*|create\w*|build\w*|implement\w*)\b",
+    re.I,
+)
 
 
 def plan_temizle(plan, faz: str | None = None, maks: int = 8) -> list[dict]:
@@ -97,6 +102,13 @@ def plan_temizle(plan, faz: str | None = None, maks: int = 8) -> list[dict]:
         temiz.append({"id": len(temiz) + 1, "aciklama": ac, "durum": "bekliyor"})
         if len(temiz) >= maks:
             break
+    if faz == "proje" and any(
+        re.search(r"\b(?:dosya_yaz|metin_degistir)\b|[\w/-]+\.\w{1,5}\b", a["aciklama"], re.I)
+        for a in temiz
+    ):
+        temiz = [a for a in temiz if not _GENEL_PROJE_ADIMI_RE.search(a["aciklama"])]
+        for i, adim in enumerate(temiz, 1):
+            adim["id"] = i
     return temiz
 
 
@@ -111,6 +123,10 @@ def _yedek_dosyalar(spec: dict, kok: str) -> list[tuple[str, str]]:
         return [(f"{kok}/CMakeLists.txt", f"{sur} Quick projesi derleme dosyası (qml dosyası kaynak/qrc olarak yüklenmeli)"),
                 (f"{kok}/main.cpp", f"QGuiApplication + QQmlApplicationEngine ile qml yükle. İstek: {ozet}"),
                 (f"{kok}/main.qml", f"Arayüz. İstek: {ozet}")]
+    if "fastapi" in y:
+        return [(f"{kok}/requirements.txt", "yalnızca iki satır: fastapi ve uvicorn"),
+                (f"{kok}/main.py", "FastAPI uygulaması (app = FastAPI()), istenen tüm uç noktalar bu dosyada; "
+                                   f"HTML döndürmesi istenen uç için HTMLResponse kullan. İstek: {ozet}")]
     if "rust" in y:
         return [(f"{kok}/Cargo.toml", "Cargo manifest"), (f"{kok}/src/main.rs", f"Giriş noktası. İstek: {ozet}")]
     if "go" in y:
@@ -120,6 +136,36 @@ def _yedek_dosyalar(spec: dict, kok: str) -> list[tuple[str, str]]:
     if y & {"c++", "c"}:
         return [(f"{kok}/main.cpp" if "c++" in y else f"{kok}/main.c", f"Giriş noktası. İstek: {ozet}")]
     return [(f"{kok}/main.py", f"Giriş noktası. İstek: {ozet}")]
+
+
+_DOSYA_YAZAN_RE = re.compile(
+    r"dosya_yaz|metin_degistir|\b[\w/-]+\.(?:py|js|ts|tsx|jsx|cpp|hpp|h|c|go|rs|qml|html|css|json|toml|txt|md|sh|java|kt|dart|ino)\b"
+    r"|\b(?:kod|dosya|script|betik|uygulama|endpoint|uç\s*nokta)\w*\s+(?:yaz|oluştur|olustur)\b|\byaz(?:ıl|il)?\b|\bimplement",
+    re.I)
+
+
+def plan_dosya_yaziyor_mu(plan) -> bool:
+    """Plan en az bir adımda gerçek kaynak dosyası yazıyor mu? (yalnız klasör/venv/komut planı = hayır)"""
+    for a in plan or []:
+        ac = a.get("aciklama") if isinstance(a, dict) else str(a)
+        if ac and _DOSYA_YAZAN_RE.search(ac):
+            return True
+    return False
+
+
+def plan_dosya_adimlariyla_tamamla(plan: list[dict], spec: dict, kok: str) -> list[dict]:
+    """Dosya yazmayan planın (ör. yalnızca 'Klasör oluştur') klasör adımlarından hemen sonrasına gerekli dosya adımlarını ekler."""
+    dosya_adimlari = [f"dosya_yaz: {yol} — {amac}" for yol, amac in _yedek_dosyalar(spec, kok)]
+    bas = 0
+    while bas < len(plan) and re.search(r"klas[öo]r", (plan[bas].get("aciklama") or "").lower()):
+        bas += 1
+    adimlar = [a["aciklama"] for a in plan[:bas]]
+    if not adimlar:
+        adimlar = [f"klasor_olustur: {kok}"]
+    elif not any(re.search(r"\bklasor_olustur\s*:", a, re.I) for a in adimlar):
+        adimlar = [f"klasor_olustur: {kok}"]
+    adimlar += dosya_adimlari + [a["aciklama"] for a in plan[bas:]]
+    return plan_temizle(adimlar)
 
 
 def _yedek_plan(spec: dict, kok: str) -> list[dict]:
@@ -147,6 +193,7 @@ def _sistem_proje(spec: dict, kok: str) -> str:
         "- Her adım TEK somut iş: klasor_olustur <yol> | dosya_yaz <tam yol> — <dosyanın amacı> | komut_calistir <komut>.\n"
         "- Dosya sayısını minimumda tut (küçük istek = 2-4 dosya). Kopyalama/taşıma adımı YAZMA. Aynı işi tekrarlama.\n"
         "- Kullanıcının istemediği özellik/şablon ekleme. En fazla 7 adım.\n"
+        "- Kullanıcı test yazılmasını isterse uygulamadan ayrı bir test dosyası için adım ekle; testleri uygulama dosyasına gömme.\n"
         "- İstek neyi istiyorsa GERÇEK implementasyon yaz. pixel art / NxN resim: YALNIZCA Python (ASLA C++/Qt/QML/PyQt/PySide). venv + pip install pillow, Image.new('RGB',(N,N)), putpixel/grid, PNG kaydet, python ile boyut assert (w==N and h==N).  (64x64 pixel art → PIL/numpy ile piksel çizen kod; yalnızca print('emoji') YASAK). Dosyalar birbiriyle tutarlı olmalı (adlar, yüklenen yollar, hedef adları)."
     )
 
@@ -175,6 +222,61 @@ def _sezgisel_yedek_plan(istek: str, maks: int = 7) -> list[dict]:
         adimlar = [istek[:300]]
     adimlar.append("Sonuçları özetle")
     return plan_temizle(adimlar, maks=maks)
+
+
+
+def _fastapi_yedek_plan(spec: dict, kok: str) -> list[dict]:
+    """FastAPI + venv + uvicorn + http kanıt şablonu (2.16)."""
+    istek = (spec.get("ozet") or spec.get("istek") or "").lower()
+    saat = bool(re.search(r"saat|clock|time", istek))
+    sistem = bool(re.search(r"sistem|system|cpu|ram|gpu|psutil", istek))
+    crud = bool(re.search(r"crud|sqlite|veritaban|database", istek))
+    adimlar = [
+        f"klasor_olustur: {kok}",
+        f"komut_calistir: python3 -m venv {kok}/.venv — sanal ortam",
+        f"dosya_yaz: {kok}/requirements.txt — fastapi uvicorn psutil",
+        f"komut_calistir: {kok}/.venv/bin/pip install -r {kok}/requirements.txt",
+        f"dosya_yaz: {kok}/main.py — FastAPI uygulama (istenen uçlar)",
+    ]
+    adimlar.append(f"surec_baslat: {kok}/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 — cwd={kok}")
+    if saat:
+        adimlar.append("http_istek_stdlib: GET http://127.0.0.1:8000/saat — kanıt")
+    if sistem:
+        adimlar.append("http_istek_stdlib: GET http://127.0.0.1:8000/sistem — kanıt")
+    if crud:
+        adimlar += [
+            "http_istek_stdlib: POST http://127.0.0.1:8000/items — create kanıt",
+            "http_istek_stdlib: GET http://127.0.0.1:8000/items — list kanıt",
+        ]
+    if not (saat or sistem or crud):
+        adimlar.append("http_istek_stdlib: GET http://127.0.0.1:8000/ — kanıt")
+    adimlar.append("surec_durdur: baslatilan uvicorn")
+    return plan_temizle(adimlar, maks=12)
+
+
+def plan_dogrula(plan: list, spec: dict, faz: str | None = None) -> dict:
+    """Proje fazında dosya_yaz + giriş dosyası + özellik + çalıştırma kontrolü."""
+    plan = plan or []
+    metin = " ".join(
+        (a.get("aciklama") if isinstance(a, dict) else str(a)) for a in plan
+    ).lower()
+    eksikler = []
+    if faz in (None, "proje", "proje_yaz", "test"):
+        if "dosya_yaz" not in metin:
+            eksikler.append("dosya_yaz yok")
+        if not re.search(r"main\.py|app\.py|index\.(js|ts)|main\.go", metin):
+            if re.search(r"fastapi|flask|api", (spec.get("ozet") or "").lower()):
+                eksikler.append("giris_dosyasi (main.py) yok")
+        if not re.search(r"surec_baslat|uvicorn|http_istek|çalıştır|calistir|pytest", metin):
+            eksikler.append("calistirma/dogrulama adimi yok")
+        ozet = (spec.get("ozet") or "").lower()
+        for ozellik, pat in (("saat", r"saat|clock"), ("sistem", r"sistem|system"), ("crud", r"crud|sqlite")):
+            if re.search(pat, ozet) and not re.search(pat, metin):
+                eksikler.append(f"ozellik_eksik:{ozellik}")
+    # tek adımlı klasör = reddet
+    if len(plan) <= 1 and "klasor" in metin and "dosya_yaz" not in metin:
+        eksikler.append("tek_adim_klasor")
+    return {"gecerli": not eksikler, "eksikler": eksikler}
 
 
 def plan_olustur(kullanici_istegi: str, onceki_baglam=None, proje_ozeti: str | None = None,
@@ -297,6 +399,32 @@ def plan_olustur(kullanici_istegi: str, onceki_baglam=None, proje_ozeti: str | N
     except Exception as e:
         plan = None
         plan_hata = f"{type(e).__name__}: {e}"
+
+    if plan and tur == "proje" and not plan_dosya_yaziyor_mu(plan):
+        # LLM yalnızca klasör/ortam adımı üretti → hiçbir kaynak dosya yazılmaz, proje boş kalırdı.
+        import sys
+        print("[planner] LLM planı hiç dosya yazmıyor; dosya_yaz adımları ekleniyor", file=sys.stderr)
+        plan = plan_dosya_adimlariyla_tamamla(plan, spec, kok)
+
+    test_istegi = bool(re.search(
+        r"\b(?:unittest|pytest|unit\s+tests?)\b|"
+        r"\btest\w*\s+(?:yaz|oluştur|olustur|ekle|create|write)\b|"
+        r"\b(?:write|create|add)\s+(?:unit\s+)?tests?\b",
+        kullanici_istegi or "",
+        re.I,
+    ))
+    if plan and tur == "proje" and test_istegi and "python" in (spec.get("yigin") or []):
+        test_dosyasi_var = any(
+            re.search(r"\btest[_-][\w.-]+\.py\b|dosya_yaz[^\n]*test", a["aciklama"], re.I)
+            for a in plan
+        )
+        if not test_dosyasi_var:
+            plan = plan_temizle(
+                [a["aciklama"] for a in plan]
+                + [f"dosya_yaz: {kok}/test_main.py — unittest ile istenen davranışları test et"],
+                "proje",
+                maks=7,
+            )
 
     if plan:
         return plan

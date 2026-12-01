@@ -104,6 +104,7 @@ def test_dosya_yaz_dogrulama():
 
 def test_proje_adi_ve_sablon_izolasyonu():
     """Varsayılan proje adı market_oto olmamalı; C++/Qt isteğinde Rust/Cargo/sepet şablonu yok."""
+    from unittest.mock import patch
     from super_agent.planner import _proje_adi, plan_olustur
 
     assert _proje_adi("basit bir şey yaz") not in ("proje_yaz", "duzenle", "")
@@ -112,7 +113,8 @@ def test_proje_adi_ve_sablon_izolasyonu():
     assert "market_oto" not in _proje_adi("C++ Qt arayüz buton")
 
     # LLM yokken yedek planı kullanır; C++/Qt isteğinde market/Cargo/sepet olmamalı
-    plan = plan_olustur("C++ ve Qt/QML ile arayüz, butona basınca hello world", faz="proje")
+    with patch("super_agent.planner.ollama_chat", side_effect=RuntimeError("LLM disabled for fallback test")):
+        plan = plan_olustur("C++ ve Qt/QML ile arayüz, butona basınca hello world", faz="proje")
     metin = " ".join(a.get("aciklama", "") for a in plan).lower()
     assert "market" not in metin and "sepet" not in metin and "stok" not in metin
     assert "productlist" not in metin and "cart.qml" not in metin

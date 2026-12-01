@@ -26,22 +26,14 @@ def _dogal_sira_anahtar(yol: Path) -> tuple:
     return (int(m.group(1)) if m else 10**9, yol.stem)
 
 
+def _konu_ve_baslik(brief: dict, istek: str):
+    from .brief import konu_ve_baslik
+    return konu_ve_baslik(brief, istek)
+
 def _baslik_uret(brief: dict, istek: str) -> str:
-    """Ham kullanıcı isteği kapak/başlık olmaz."""
-    ozet = (brief.get("ozet") or "").strip()
-    if ozet and len(ozet.split()) <= 12 and not any(
-        x in ozet.lower() for x in ("yaz", "pdf", "sayfa", "kitap yaz", "oluştur")
-    ):
-        return ozet[:80]
-    # konu tahmini: ilk anlamlı sözcükler
-    for ayir in (" hakkında", " üzerine", " ile ilgili", " about "):
-        if ayir in (istek or "").lower():
-            par = istek.split(ayir if ayir in istek else ayir.strip())[0]
-            par = re.sub(r"(?i)^(bana |lütfen |please )", "", par.strip())
-            if 2 <= len(par.split()) <= 8:
-                return par.strip()[:80]
-    tur = brief.get("gorev_turu") or "Belge"
-    return f"{tur.replace('_', ' ').title()}"
+    _, b = _konu_ve_baslik(brief, istek)
+    return b
+
 
 
 def _llm_fn_uret(rol: str = "yazar_uzun"):
@@ -82,7 +74,8 @@ def dugum_calistir_fabrikasi(
     from .docspec import dogal_dilden_docspec, sayfa_kelime_butcesi
     from .arastirma import alt_soru_uret_sezgisel, not_olustur
 
-    konu = _baslik_uret(brief, istek)
+    konu, baslik_kapak = _konu_ve_baslik(brief, istek)
+    meta_konu = konu
     sayfa = int((brief.get("bicim_istegi") or {}).get("sayfa_sayisi") or 10)
     spec = dogal_dilden_docspec(istek or konu, brief.get("bicim_istegi"))
     toplam_kelime = sayfa_kelime_butcesi(
@@ -167,16 +160,41 @@ def dugum_calistir_fabrikasi(
                     bolumler = json.loads(iskelet_yol.read_text(encoding="utf-8")).get("bolumler") or []
                 else:
                     bolumler = [{"id": "b1", "baslik": konu, "hedef_kelime": 400}]
+
+                # Araştırma notlarını yazara ver (P0-C)
+                not_metinleri = []
+                for np in list(rs.notlari_listele())[:12]:
+                    if np.stem == "alt_sorular":
+                        continue  # alt soru listesi kaynak kanıt sayılmaz
+                    try:
+                        not_metinleri.append(np.read_text(encoding="utf-8", errors="replace")[:800])
+                    except Exception:
+                        pass
+                src = rs.root / "sources.json"
+                if src.exists():
+                    try:
+                        st = src.read_text(encoding="utf-8", errors="replace")
+                        if st.strip() not in ("", "[]"):
+                            not_metinleri.append("SOURCES:\n" + st[:1500])
+                    except Exception:
+                        pass
+                arastirma_ctx = "\n---\n".join(not_metinleri) if not_metinleri else "(kaynak notu yok — iddiaları spekülatif işaretle)"
+
                 yazilan = []
+                onceki_ozet = ""
                 for b in bolumler:
                     sys_p = (
                         "Türkçe teknik bölüm yaz. Yalnızca Markdown içerik döndür. "
-                        "TODO, Lorem, yer tutucu, 'bu metin drafts altına' gibi meta cümle YASAK. "
-                        "Somut teknik bilgi ver."
+                        "TODO, Lorem, yer tutucu, meta cümle YASAK. "
+                        f"Konu mutlaka şudur: {konu}. Başka konuya kayma. "
+                        "Kaynak notlarındaki iddiaları kullan; uydurma sürüm/URL yazma."
                     )
                     user_p = (
-                        f"Başlık: {b['baslik']}\nHedef kelime: {b.get('hedef_kelime')}\n"
                         f"Konu: {konu}\n"
+                        f"Başlık: {b['baslik']}\n"
+                        f"Hedef kelime: {b.get('hedef_kelime')}\n"
+                        f"Önceki bölüm özeti: {onceki_ozet or '(ilk bölüm)'}\n"
+                        f"Kaynak notları:\n{arastirma_ctx}\n"
                     )
                     try:
                         ham = llm_fn(sys_p, user_p)
@@ -202,6 +220,7 @@ def dugum_calistir_fabrikasi(
                         md = f"## {b['baslik']}\n\n{md}\n"
                     p = rs.draft_yaz(b["id"], md)
                     yazilan.append(str(p))
+                    onceki_ozet = " ".join(md.split()[-40:])
                 meta["drafts"] = yazilan
                 meta["adet"] = len(yazilan)
                 if fake_isaret:
@@ -267,7 +286,7 @@ def dugum_calistir_fabrikasi(
                 dspec = dogal_dilden_docspec(istek or konu, brief.get("bicim_istegi"))
                 out = rs.root / "out" / "kitap.pdf"
                 sonuc = belge_olustur(
-                    ms, out, docspec=dspec, baslik=konu[:80], yazar="Super Agent"
+                    ms, out, docspec=dspec, baslik=(baslik_kapak or konu)[:80], yazar="Super Agent"
                 )
                 meta.update(sonuc)
                 # reportlab yok / txt fallback → BLOKE (K6)

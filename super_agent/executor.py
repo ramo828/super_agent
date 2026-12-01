@@ -16,6 +16,7 @@ import inspect
 import json
 import re
 import time
+from pathlib import Path
 
 from . import config as cfg
 from .anlayici import dizin_ozeti
@@ -187,17 +188,69 @@ def _hedef_anahtar(ad: str, args: dict) -> str:
     return ad
 
 
+def _kok_yolu(yol: str, kok: str) -> str:
+    """Resolve project-relative paths against the selected project, not the agent's cwd."""
+    root = Path(kok).expanduser().resolve()
+    aday = Path(str(yol)).expanduser()
+    if not aday.is_absolute():
+        parcalar = aday.parts
+        if parcalar and parcalar[0] == root.name:
+            aday = Path(*parcalar[1:]) if len(parcalar) > 1 else Path(".")
+        aday = root / aday
+    cozulen = aday.resolve()
+    if cozulen != root and root not in cozulen.parents:
+        raise ValueError(f"Yol proje klasörünün dışına çıkıyor: {yol}")
+    return str(cozulen)
+
+
+def _planlanan_dosya_yolu(aciklama: str, kok: str | None) -> str | None:
+    if not kok:
+        return None
+    eslesme = re.search(r"\bdosya_yaz\s*[: ]+[`'\"]?([^\s`'\";,]+)", aciklama, re.I)
+    if not eslesme:
+        return None
+    try:
+        return _kok_yolu(eslesme.group(1).rstrip("."), kok)
+    except ValueError:
+        return None
+
+
+def _harici_bagimlilik_yasak(gorev: str) -> bool:
+    return bool(re.search(
+        r"\b(?:harici|ek|dış|dis)\s+(?:python\s+)?(?:bağımlılık|bagimlilik|paket)\w*\s+"
+        r"(?:kullanmadan|kullanma|olmadan|eklemeden|kurmadan)\b|"
+        r"\bwithout\s+(?:external\s+)?dependencies\b|\bno\s+external\s+dependencies\b",
+        gorev or "",
+        re.I,
+    ))
+
+
+def _paket_kurulum_komutu(komut: str) -> bool:
+    return bool(re.search(
+        r"(?:python\d+(?:\.\d+)?\s+-m\s+pip|pip\d*(?:\.\d+)?|uv\s+pip)\s+install\b|"
+        r"\b(?:uv\s+sync|npm\s+(?:install|i|ci)|pnpm\s+(?:install|add)|yarn\s+(?:add|install)|"
+        r"apt(?:-get)?\s+install|brew\s+install|conda\s+install|cargo\s+add|go\s+get)\b",
+        komut or "",
+        re.I,
+    ))
+
+
 def _sistem_prompt(spec: dict | None, kok: str | None, kod: bool, arastirma: bool, pdf_final: bool) -> str:
     spec = spec or {}
     yigin = ", ".join(spec.get("yigin") or []) or "belirtilmedi"
     kisit = "; ".join(spec.get("kisitlar") or []) or "yok"
     p = ["Sen tek adım uygulayan bir Executor'sun. SADECE verilen adımı uygula; her iş için ARAÇ ÇAĞIR, açıklama yazma.\n"]
     if kod:
+        ozellikler = "\n".join(f"- {o}" for o in spec.get("ozellikler") or []) or "- Kullanıcı isteğinden çıkar"
         p.append(
-            f"Proje klasörü: {kok or '(adımda belirtilen yol)'} — dosyaları DOĞRUDAN buraya yaz (göreli yol kullan).\n"
-            f"Teknoloji yığını: {yigin}. Kısıtlar: {kisit}. Adımda ve istekte olmayan dil/çatı KULLANMA.\n"
+            f"Proje klasörü: {kok or '(adımda belirtilen yol)'} — bütün dosya/klasör yollarını bu köke göre ver; "
+            "göreli yollar agent çalışma dizinine bağlanır.\n"
+            f"Teknoloji yığını: {yigin}. Kısıtlar: {kisit}. İstenen özellikler:\n{ozellikler}\n"
+            "İsteğin açık davranışlarını gerçek olarak uygula; menü/ayar sabitleriyle işlev varmış gibi gösterme.\n"
+            "Adımda ve istekte olmayan dil/çatı KULLANMA.\n"
             f"ORTAM:\n{ortam_ozeti()}\n"
             "- dosya_yaz: dosyanın TAM ve çalışır içeriğini yaz ('...', 'geri kalan kod' yer tutucusu YASAK).\n"
+            "- Yalnızca bu adımda belirtilen dosyayı yaz; birden fazla dosyayı tek yanıtta üretme. Python metinlerinde satır sonu için '\\n' kullan.\n"
             "- Dosyalar birbiriyle tutarlı olsun (qml/resource yolları, hedef adları, include'lar).\n"
             "- sudo/paket kurulumu YAPMA; eksik paketi çalışmayı bırakmadan sonucta bildir.\n"
             "- GUI/etkileşimli programı çalıştırma; derleme/sözdizimi denetimi yap.\n"
@@ -218,7 +271,13 @@ def _sistem_prompt(spec: dict | None, kok: str | None, kod: bool, arastirma: boo
     return "\n".join(p)
 
 
-def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = None, kok: str | None = None) -> tuple[str, bool]:
+def adimi_uygula(
+    adim: dict,
+    onceki_sonuclar: list[str],
+    spec: dict | None = None,
+    kok: str | None = None,
+    gorev: str = "",
+) -> tuple[str, bool]:
     """Tek bir plan adımını uygular. Döner: (özet, başarılı_mı)."""
     aciklama = adim.get("aciklama") or ""
     pdf_final = _pdf_adimi_mi(aciklama)
@@ -236,6 +295,28 @@ def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = Non
     sistem = {"role": "system", "content": _sistem_prompt(spec, kok, kod, arastirma, pdf_final)}
     context = "\n".join(onceki_sonuclar[-8:])
     user_content = f"Adım:\n{aciklama}\n"
+    if kod and gorev:
+        user_content = f"Kullanıcının tam isteği:\n{gorev[:2000]}\n\n{user_content}"
+        if _harici_bagimlilik_yasak(gorev):
+            user_content += "\nKATI KISIT: Harici paket/bağımlılık ekleme veya kurma; yalnızca standart kütüphaneyi kullan.\n"
+        if re.search(r"\b(?:cli|komut\s+satırı|command[- ]line)\b", gorev, re.I):
+            user_content += (
+                "\nCLI KISITI: Gerçek bir komut satırı arayüzü oluştur; ekle/listele/sil gibi komutlar "
+                "argümanlardan çalışmalı. __main__ içinde sabit demo verisi çalıştırma.\n"
+            )
+        if (
+            re.search(r"\bjson\b", gorev, re.I)
+            and re.search(r"\b(?:dosya|kaydet|sakla|kalıcı|kalici|save|persist)\w*", gorev, re.I)
+        ):
+            user_content += (
+                "JSON KISITI: Tek ve geçerli bir JSON belgesi kullan; json.load/json.dump ile oku/yaz, "
+                "JSONL veya satır satır ekleme kullanma.\n"
+            )
+        if re.search(r"\b(?:unittest|pytest|unit\s+tests?)\b|test\w*\s+(?:yaz|oluştur|olustur)", gorev, re.I):
+            user_content += (
+                "TEST KISITI: Testler gerçek uygulama fonksiyonlarını veya CLI'ı çağırmalı; "
+                "kalıcı veri dosyası için geçici dizin kullanmalı ve istenen CRUD/validasyon davranışlarını kapsamalı.\n"
+            )
     if context:
         user_content += f"\nÖnceki adımların sonuçları:\n{context}"
     try:
@@ -290,6 +371,7 @@ def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = Non
     arac_sayisi = basarili_arac = 0
     pdf_cagrildi = False
     cozulmemis: dict[str, dict] = {}
+    planlanan_dosya = _planlanan_dosya_yolu(aciklama, kok)
     ayni_hata: dict[str, int] = {}
     uyari_sayisi = 0
     zaman_asimli_imzalar: set[str] = set()
@@ -377,6 +459,29 @@ def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = Non
             if not isinstance(args, dict):
                 args = {}
             args, atilan = _arac_args_normalle_ayrintili(ad, args)
+            if kod and kok:
+                try:
+                    yol_argumanlari = {
+                        "dosya_yaz": ("dosya_yolu",),
+                        "dosya_oku": ("dosya_yolu",),
+                        "dosya_sil": ("dosya_yolu",),
+                        "metin_degistir": ("dosya_yolu",),
+                        "proje_tani_ve_test_et": ("proje_yolu",),
+                    }
+                    for anahtar in yol_argumanlari.get(ad, ()):
+                        if args.get(anahtar):
+                            args[anahtar] = _kok_yolu(args[anahtar], kok)
+                    if ad in ("dosya_ara", "mevcut_dosyalari_listele"):
+                        args["klasor"] = _kok_yolu(args.get("klasor") or ".", kok)
+                    if ad == "klasor_olustur" and args.get("klasor_yolu"):
+                        yollar = re.split(r"[,;\n]+", str(args["klasor_yolu"]))
+                        args["klasor_yolu"] = ";".join(
+                            _kok_yolu(y.strip(), kok) for y in yollar if y.strip()
+                        )
+                    if ad in ("komut_calistir", "surec_baslat"):
+                        args["cwd"] = _kok_yolu(args.get("cwd") or kok, kok)
+                except ValueError as e:
+                    return f"Proje dışına çıkan yol reddedildi: {e}", False
             # Yalnizca yol TEK segment ve faz/jenerik ad ise rewrite (mutlak /tmp/... dokunma)
             if ad == "klasor_olustur":
                 raw = str(args.get("klasor_yolu") or "").strip()
@@ -455,7 +560,27 @@ def adimi_uygula(adim: dict, onceki_sonuclar: list[str], spec: dict | None = Non
             print(f"    → {ad}({ {k: (str(v)[:70] + '…' if len(str(v)) > 70 else v) for k, v in args.items()} })")
             fonksiyon = TOOL_MAP.get(ad)
             t_bas = time.time()
-            if fonksiyon:
+            yazilan_yol = args.get("dosya_yolu")
+            kapsam_disi_yazma = (
+                planlanan_dosya
+                and ad in {"dosya_yaz", "metin_degistir", "dosya_sil"}
+                and yazilan_yol
+                and str(Path(str(yazilan_yol)).resolve()) != planlanan_dosya
+            )
+            bagimlilik_kurulumu = (
+                _harici_bagimlilik_yasak(gorev)
+                and ad in {"komut_calistir", "surec_baslat"}
+                and _paket_kurulum_komutu(str(args.get("komut") or ""))
+            )
+            if kapsam_disi_yazma:
+                sonuc = json.dumps({
+                    "hata": f"Plan dışı dosya değişikliği reddedildi; bu adım yalnızca {Path(planlanan_dosya).name} dosyasını değiştirebilir."
+                }, ensure_ascii=False)
+            elif bagimlilik_kurulumu:
+                sonuc = json.dumps({
+                    "hata": "Kullanıcı harici bağımlılıkları yasakladı; paket kurulumunu yapma ve standart kütüphane kullan."
+                }, ensure_ascii=False)
+            elif fonksiyon:
                 try:
                     sonuc = fonksiyon(**args)
                 except TypeError as e:

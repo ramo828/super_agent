@@ -39,6 +39,11 @@ _KALIPLAR: dict[str, list[str]] = {
         r"\b(uygulama|otomasyon|sistem|modül|modul|program)\w*\s*(yaz|oluştur|olustur)",
         r"\bkod(u|unu)?\s*yaz", r"\bbackend\b", r"\bfrontend\b", r"\bqml\b", r"\bcargo\b",
         r"\bklasör\s*oluştur", r"\bklasor\s*olustur", r"\bklas[öo]r(\s+ad[ıi]nda)?\b.{0,60}\b(yaz|oluştur|olustur)",
+        # 2.16: kur / api / endpoint
+        r"\b(kur|kurulum|hazırla|hazirla|geliştir|gelistir)\b",
+        r"\b(api|endpoint|crud|servis|sunucu|server).{0,30}\b(kur|yaz|oluştur|olustur|yap|hazırla|hazirla)\b",
+        r"\b(kur|yaz|oluştur|olustur|yap).{0,30}\b(api|endpoint|crud|servis|fastapi|flask)\b",
+        r"\bfastapi\b", r"\bflask\b", r"\buvicorn\b",
     ],
     "duzenle": [
         r"\bduzenle\b", r"\bdüzenle\b", r"\brefactor\b", r"\bgüncelle\b", r"\bguncelle\b",
@@ -52,6 +57,10 @@ _KALIPLAR: dict[str, list[str]] = {
         r"\bhataları\s*bul", r"\bhatalari\s*bul", r"\bhataları\s*düzelt", r"\bhatalari\s*duzelt",
         r"\bçalıştır\b", r"\bcalistir\b", r"\bdoğrula\b", r"\bdogrula\b",
         r"\bunittest\b", r"\bpytest\b", r"\bcargo\s+test\b", r"\bcargo\s+check\b",
+    
+        r"\bkan[ıi]t\b", r"\bçıktı\s*göster", r"\bcikti\s*goster", r"\bgöster\b", r"\bgoster\b",
+        r"\bdoğrula\b", r"\bdogrula\b", r"\bçalıştır\b", r"\bcalistir\b", r"\brun\b",
+        r"\bhttp\s*istek", r"\brequest\b", r"\bendpoint\s*dene",
     ],
     "dokumantasyon_pdf": [
         r"\bpdf\b", r"\bkitap\b", r"\bel\s*kitab", r"\brapor\b",
@@ -146,12 +155,24 @@ def dinamik_adim_zinciri_cikar(istek: str) -> List[str]:
             tekil.append(f)
 
     if not tekil:
-        if re.search(r"\b(yaz|oluştur|olustur|kod)\b", t):
+        if re.search(r"\b(api|fastapi|flask|endpoint|crud|sunucu|server|kur|yaz|oluştur|olustur|kod)\b", t):
             tekil = ["proje_yaz"]
         elif re.search(r"\b(nedir|ne\s+demek)\b", t):
             tekil = ["arastirma"]
+        elif len(t) > 80 and re.search(r"\b(api|fastapi|uygulama|proje)\b", t):
+            tekil = ["proje_yaz"]
         else:
-            tekil = ["arastirma"] if len(t) > 80 else []
+            tekil = []
+    # kanıt/çalıştır — olumsuzluk yoksa test_ve_debug ekle
+    for m in re.finditer(r"\b(kan[ıi]t|çalıştır|calistir|doğrula|dogrula)\b", t):
+        if not _olumsuz_mu(t, m.start(), m.end()):
+            if "test_ve_debug" not in tekil:
+                tekil.append("test_ve_debug")
+            break
+    # "göster" tek başına zayıf; "saat göster" / "çıktı göster" ile
+    if re.search(r"\b(çıktı\s*göster|cikti\s*goster|saat\s*göster|kan[ıi]t\s*göster)\b", t):
+        if "test_ve_debug" not in tekil:
+            tekil.append("test_ve_debug")
     return tekil
 
 

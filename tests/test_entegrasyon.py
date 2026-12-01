@@ -101,3 +101,70 @@ def test_baslik_ham_istek_degil():
     assert "20 sayfa" not in b.lower()
     assert "yaz" not in b.lower() or b.lower().startswith("rust")
     assert "rust" in b.lower() or "kitap" in b.lower() or "belge" in b.lower()
+
+
+def test_konu_tek_kelime_rust():
+    from super_agent.brief import sezgisel_brief, konu_ve_baslik
+    b = sezgisel_brief("rust hakkında 20 sayfalık kitap yaz pdf")
+    assert b["konu"].lower() == "rust", b
+    k, bas = konu_ve_baslik({}, "bana docker swarm hakkında rapor")
+    assert "docker" in k.lower() and "swarm" in k.lower(), k
+    assert "yaz" not in bas.lower()
+
+
+def test_kaynaksiz_surum_kritik():
+    from super_agent.denetim import bolum_denetle, yazi_kapisi
+    metin = "Bu bölümde Framework 3.5 kullanıyoruz. Resmi site https://ornek.invalid/x."
+    b = bolum_denetle(metin, dosya="b2.md", rs=None)
+    assert any(x.get("ciddiyet") == "kritik" and "kaynak" in x.get("tur", "") for x in b), b
+    k = yazi_kapisi(b)
+    assert k["acik"] is False
+
+
+def test_sayfa_iskalandi_kapi_kapali():
+    from super_agent.denetim import yazi_kapisi
+    k = yazi_kapisi([], sayfa_hedef=20, sayfa_uretilen=30)
+    assert k["acik"] is False
+    assert any(b.get("tur") == "sayfa_iskalandi" for b in k["bulgular"])
+
+
+def test_kod_syntax_bulgusu():
+    from super_agent.denetim import bolum_denetle
+    b = bolum_denetle("Örnek:\n```python\ndef foo(\nprint(1)\n```\n", dosya="b1.md")
+    assert any(x.get("tur") == "kod_derlenmiyor" for x in b), b
+
+
+def test_python_tautolojik_testler_projeyi_dogrulamiyor():
+    from super_agent.verifier import coklu_dil_dogrula
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "main.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        (root / "test_main.py").write_text(
+            "import unittest\nclass TestMain(unittest.TestCase):\n"
+            "    def test_example(self):\n        self.assertEqual(1, 1)\n",
+            encoding="utf-8",
+        )
+        sonuc = coklu_dil_dogrula(root, derin=False)
+
+    assert sonuc["durum"] == "kod_hatasi", sonuc
+    assert "uygulama modülünü veya CLI'ı çalıştırmıyor" in sonuc["hatalar"], sonuc["hatalar"]
+    assert not any("Anaconda" in u for u in sonuc["uyarilar"]), sonuc["uyarilar"]
+
+
+def test_python_testi_modulu_import_edip_cagirmiyorsa_reddedilir():
+    from super_agent.verifier import coklu_dil_dogrula
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "main.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        (root / "test_main.py").write_text(
+            "import unittest\nimport main\n"
+            "class TestMain(unittest.TestCase):\n"
+            "    def test_example(self):\n        self.assertEqual(1, 1)\n",
+            encoding="utf-8",
+        )
+        sonuc = coklu_dil_dogrula(root, derin=False)
+
+    assert sonuc["durum"] == "kod_hatasi", sonuc
+    assert "import ediyor ama fonksiyonlarını çağırmıyor" in sonuc["hatalar"], sonuc["hatalar"]

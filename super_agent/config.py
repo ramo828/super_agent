@@ -2,7 +2,7 @@ from pathlib import Path
 import os
 
 # Merkezi sürüm — her düzenleme turunda artırılır. main.py banner ve README bunu kullanır.
-VERSION = "2.14.0"
+VERSION = "2.16.0"
 
 # Tüm dosya/klasör işlemlerinin kökü (kullanıcı açıkça farklı bir yol vermedikçe)
 PROJECT_ROOT = Path.cwd().resolve()
@@ -78,7 +78,7 @@ OGRENME_MODELI = os.getenv("SUPER_AGENT_LEARN_MODEL", EXECUTOR_MODEL)
 
 WEB_TIMEOUT = 25
 WEB_MAKS_BAYT = 8_000_000
-WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) SuperAgent/2.14"
+WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) SuperAgent/2.16"
 DOKUMAN_MAKS_SAYFA = 60
 DOKUMAN_MAKS_SURE = 300
 EKLENTI_KLASORU = Path("eklentiler")
@@ -95,3 +95,16 @@ RUNS_DIR.mkdir(exist_ok=True, parents=True)
 YUKSELTME_PROFIL = os.getenv("SUPER_AGENT_YUKSELTME", "yerel_buyuk_izinli")
 YUKSELTME_BUTCE_USD = float(os.getenv("SUPER_AGENT_BUTCE_USD", "5"))
 DENEME_BUTCESI = int(os.getenv("SUPER_AGENT_DENEME_BUTCESI", "12"))
+
+def get_runs_dir():
+    p = Path(os.getenv("SUPER_AGENT_RUNS_DIR", str(RUNS_DIR)))
+    p.mkdir(exist_ok=True, parents=True)
+    return p
+
+# 2.16: kullanıcı projeleri agent kaynak klasöründen ayrı
+# Varsayılan: PROJECT_ROOT (eski davranış). İzolasyon için SUPER_AGENT_WORKSPACE=~/super_agent_projects
+WORKSPACE = Path(os.getenv("SUPER_AGENT_WORKSPACE", str(PROJECT_ROOT))).expanduser()
+try:
+    WORKSPACE.mkdir(parents=True, exist_ok=True)
+except Exception:
+    pass

@@ -29,6 +29,8 @@ _AD_STOP = {
     "benim", "senin", "bana", "sen", "ben", "mesela", "ornek", "örnek", "yazilim", "yazılım", "program", "oyun",
     # Faz adlari asla klasor adi olamaz
     "proje_yaz", "duzenle", "arastirma", "test_ve_debug", "dokumantasyon_pdf", "sistem_gorevi", "test", "debug", "pdf",
+    # 2.16: ad kelimelerinin kendisi ad olamaz
+    "adi", "adı", "isim", "name", "klasor", "klasör", "main", "api", "server", "servis", "service",
 }
 
 _ISIM = r"[A-Za-z][A-Za-z0-9_-]{1,39}"
@@ -46,6 +48,10 @@ _AD_KALIPLARI = [
     rf"\b({_ISIM})\s+(?:klas[öo]r\w*|dizin\w*|folder)\b",
     # "klasör foo", "proje foo"
     rf"\b(?:klas[öo]r\w*|folder|proje)\s+({_ISIM})\b",
+    # "proje adi/adı X", "Proje adi crud_api"
+    rf"\bproje\s+ad[ıi]\s+({_ISIM})\b",
+    # "X adinda proje"
+    rf"\b({_ISIM})\s+ad[ıi]nda\s+(?:bir\s+)?proje\b",
 ]
 
 
@@ -218,6 +224,81 @@ def basit_mesaj_mi(istek: str) -> bool:
 
 
 # ---------------------------------------------------------------- aktif proje
+
+
+def proje_adi_belirle(istek: str, spec: dict | None = None, mevcut_klasorler: list | None = None) -> dict:
+    """Tek merkez: açık ad > konu slug > yığın+özellik. Çakışmada _2,_3.
+
+    Döner: {ad, gerekce, acik, cakisma}
+    """
+    spec = spec or {}
+    istek = istek or ""
+    mevcut = set(mevcut_klasorler or [])
+    try:
+        from . import config as cfg
+        ws = getattr(cfg, "WORKSPACE", None) or getattr(cfg, "PROJECT_ROOT", None)
+        if ws and Path(ws).is_dir():
+            for c in Path(ws).iterdir():
+                if c.is_dir():
+                    mevcut.add(c.name)
+    except Exception:
+        pass
+
+    acik = proje_adi_cikar(istek)
+    gerekce = ""
+    if acik and acik.lower() not in _AD_STOP and acik.lower() not in _FAZ_ADLARI:
+        ad = acik
+        gerekce = "acik_ad"
+    else:
+        # konu tabanlı
+        ad = konu_slug_uret(istek)
+        gerekce = "konu_slug"
+        # fastapi / stack ipuçları
+        low = istek.lower()
+        if re.search(r"fastapi|flask|django", low) and not re.search(r"fastapi|flask|django", ad, re.I):
+            yigin = "fastapi" if "fastapi" in low else ("flask" if "flask" in low else "django")
+            oz = "crud" if re.search(r"\bcrud\b", low) else (
+                "system_info" if re.search(r"sistem|system|cpu|ram|saat|clock", low) else "api"
+            )
+            ad = f"{yigin}_{oz}"
+            gerekce = "yigin_ozellik"
+        # doğrula
+        if not re.match(r"^[a-z][a-z0-9_]{2,30}$", ad.lower()):
+            ad = re.sub(r"[^a-z0-9_]", "_", ad.lower()).strip("_")
+            if not ad or ad[0].isdigit():
+                ad = "app_" + (ad or "proj")
+            gerekce += "+slug_fix"
+        if ad.lower() in _FAZ_ADLARI or ad.lower() in _AD_STOP:
+            ad = "user_project"
+            gerekce = "fallback_generic"
+        if re.search(r"_\d{2,}$", ad):
+            ad = re.sub(r"_\d{2,}$", "", ad)
+            gerekce += "+strip_numeric"
+
+    # çakışma
+    cakisma = False
+    base = ad
+    duzenle = bool(spec.get("fazlar") and any(f in (spec.get("fazlar") or []) for f in ("duzenle", "test_ve_debug"))
+                   and "proje_yaz" not in (spec.get("fazlar") or []))
+    if duzenle:
+        akt = aktif_proje_oku()
+        if akt.get("ad"):
+            return {"ad": akt["ad"], "gerekce": "aktif_proje", "acik": False, "cakisma": False}
+    n = 2
+    while ad in mevcut or (getattr(__import__("super_agent.config", fromlist=["WORKSPACE"]), "WORKSPACE", Path(".")) / ad).exists():
+        # yalnızca yeni projede _N
+        if duzenle:
+            break
+        cakisma = True
+        ad = f"{base}_{n}"
+        n += 1
+        if n > 30:
+            break
+        gerekce = gerekce + "+cakisma" if "+cakisma" not in gerekce else gerekce
+
+    return {"ad": ad, "gerekce": gerekce, "acik": bool(acik), "cakisma": cakisma}
+
+
 def aktif_proje_oku() -> dict:
     try:
         d = json.loads(Path(config.AKTIF_PROJE_DOSYASI).read_text(encoding="utf-8"))
@@ -232,7 +313,7 @@ def aktif_proje_yaz(ad: str | None, yol: str | None = None, yigin: list[str] | N
     try:
         Path(config.AKTIF_PROJE_DOSYASI).parent.mkdir(parents=True, exist_ok=True)
         Path(config.AKTIF_PROJE_DOSYASI).write_text(json.dumps({
-            "ad": ad, "yol": yol or str((config.PROJECT_ROOT / ad)), "yigin": yigin or [],
+            "ad": ad, "yol": yol or str((getattr(config, "WORKSPACE", config.PROJECT_ROOT) / ad)), "yigin": yigin or [],
             "istek": istek[:300], "zaman": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:

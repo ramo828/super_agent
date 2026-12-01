@@ -33,18 +33,18 @@ def test_run_store_atomik_ve_resume():
 def test_brief_uc_ornek_sezgisel():
     from super_agent.brief import brief_cikar, tr_normalize
     assert "hakkinda" in tr_normalize("hakkında")
-    b1 = brief_cikar("Rust hakkında 40 sayfalık kitap yaz, A5, mavi tonlar", llm_fn=None)
+    b1 = brief_cikar("Rust hakkında 40 sayfalık kitap yaz, A5, mavi tonlar", llm_fn=lambda *_: None)
     assert b1["gorev_turu"] == "kitap"
     assert b1["teslim"]["bicim"] == "pdf"
     assert b1["arastirma"]["dil"] == "en"
     assert b1["bicim_istegi"].get("sayfa_sayisi") == 40
     assert b1["bicim_istegi"].get("sayfa_boyutu") == "A5"
 
-    b2 = brief_cikar("https://example.com/article sayfasından bilim adamlarını CSV çıkar", llm_fn=None)
+    b2 = brief_cikar("https://example.com/article sayfasından bilim adamlarını CSV çıkar", llm_fn=lambda *_: None)
     assert b2["gorev_turu"] == "veri_cikarimi"
     assert b2["teslim"]["bicim"] == "csv"
 
-    b3 = brief_cikar("her gün sabah 9'da gazete özeti PDF üret", llm_fn=None)
+    b3 = brief_cikar("her gün sabah 9'da gazete özeti PDF üret", llm_fn=lambda *_: None)
     assert b3["gorev_turu"] == "otomasyon"
     assert b3["zamanlama"]["var"] is True
     assert "09:00" in (b3["zamanlama"]["ifade"] or "")
@@ -68,6 +68,30 @@ def test_brief_llm_sahte():
 
     b = brief_cikar("bir şey", llm_fn=fake)
     assert b["gorev_turu"] == "kitap" and b["bicim_istegi"]["sayfa_sayisi"] == 20
+
+
+def test_brief_llm_ciktisi_acik_istekleri_kaybetmez():
+    from super_agent.brief import brief_cikar
+
+    def fake(*_):
+        return {
+            "gorev_turu": "kitap",
+            "teslim": {"bicim": "kitap"},
+            "bicim_istegi": {"sayfa_sayisi": None, "sayfa_boyutu": "A4", "renk_temasi": None},
+            "arastirma": {"gerekli": True, "dil": "en"},
+            "zamanlama": {"var": False},
+            "kaynaklar": [],
+            "varsayimlar": [],
+            "bloke_belirsizlikler": [],
+            "ozet": "Rust kitabı",
+        }
+
+    brief = brief_cikar("Rust hakkında 40 sayfalık kitap yaz, A5, mavi tonlar", llm_fn=fake)
+    assert brief["gorev_turu"] == "kitap"
+    assert brief["teslim"]["bicim"] == "pdf"
+    assert brief["bicim_istegi"]["sayfa_sayisi"] == 40
+    assert brief["bicim_istegi"]["sayfa_boyutu"] == "A5"
+    assert brief["bicim_istegi"]["renk_temasi"]["ana"] == "#1a4f8b"
 
 
 def test_graph_dongu_reddi_ve_bagimsiz_devam():

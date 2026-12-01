@@ -45,6 +45,8 @@ def _varsayilan_brief(istek: str) -> dict:
         "varsayimlar": [],
         "bloke_belirsizlikler": [],
         "ozet": (istek or "")[:200],
+        "konu": None,
+        "baslik": None,
     }
 
 
@@ -78,6 +80,53 @@ def brief_dogrula(ham: Any) -> tuple[dict | None, list[str]]:
     if hatalar and tur not in GOREV_TURLERI:
         return None, hatalar
     return b, hatalar
+
+
+
+def konu_ve_baslik(brief: dict, istek: str) -> tuple:
+    """(konu, baslik). Ham istek ASLA ikisi de olmaz. Tek kelime konu geçerli (Rust, Docker)."""
+    import re
+    if brief.get("konu"):
+        konu = str(brief["konu"]).strip()
+        baslik = str(brief.get("baslik") or konu).strip()
+        return konu[:80], baslik[:80]
+
+    raw = (istek or "").strip()
+    low = raw.lower()
+    konu = None
+    for ayir in (" hakkında", " üzerine", " ile ilgili", " about ", " on "):
+        idx = low.find(ayir)
+        if idx > 0:
+            par = raw[:idx].strip()
+            par = re.sub(r"(?i)^(bana |lütfen |lutfen |please |bir )", "", par).strip()
+            if par and par.lower() not in ("kitap", "rapor", "belge", "book", "report", "pdf"):
+                konu = par
+                break
+    if not konu:
+        stop = {"yaz", "yazin", "yazın", "olustur", "oluştur", "pdf", "csv", "rapor", "kitap",
+                "sayfalik", "sayfalık", "hakkinda", "hakkında", "bana", "lutfen", "lütfen", "please"}
+        toks = re.findall(r"[\wçğıöşüÇĞİÖŞÜ]+", raw)
+        aday = []
+        for t in toks:
+            if t.lower() in stop or t.isdigit():
+                if aday:
+                    break
+                continue
+            aday.append(t)
+            if len(aday) >= 6:
+                break
+        if aday:
+            konu = " ".join(aday)
+    if not konu or konu.lower() in ("kitap", "rapor", "belge", "book", "report"):
+        o = re.sub(r"(?i)\b(yaz|pdf|sayfa\w*|kitap|rapor|oluştur|olustur)\b", "", brief.get("ozet") or "")
+        o = re.sub(r"\s+", " ", o).strip(" ,.-")
+        konu = o[:60] if o else (brief.get("gorev_turu") or "genel konu")
+
+    baslik = brief.get("baslik") or konu
+    for kir in (" yaz", " pdf", " csv", ", A5", ", a5", " içindekiler", " mavi tema"):
+        if kir.lower() in baslik.lower():
+            baslik = re.sub(re.escape(kir), "", baslik, flags=re.I).strip(" ,")
+    return str(konu)[:80], str(baslik)[:80]
 
 
 def sezgisel_brief(istek: str) -> dict:
@@ -136,7 +185,47 @@ def sezgisel_brief(istek: str) -> dict:
         b["bicim_istegi"]["sayfa_boyutu"] = "A5"
 
     b["ozet"] = (istek or "")[:200]
+    k, bas = konu_ve_baslik(b, istek)
+    b["konu"] = k
+    b["baslik"] = bas
     return b
+
+
+def _istege_gore_brief_duzelt(brief: dict, istek: str) -> dict:
+    """Keep explicit, machine-detectable requirements from being lost in a valid LLM response."""
+    norm = tr_normalize(istek or "").lower()
+    sezgisel = sezgisel_brief(istek)
+    bicim = brief.setdefault("bicim_istegi", {})
+
+    kitap_istegi = bool(
+        re.search(r"\b(kitap|book|handbook|kilavuz)\b", norm)
+        and re.search(r"\b(yaz|hazirla|olustur|uret|write|create|generate)\b", norm)
+    ) or bool(re.search(r"\b\d+\s*sayfa", norm))
+    if kitap_istegi:
+        brief["gorev_turu"] = "kitap"
+        brief.setdefault("teslim", {})["bicim"] = sezgisel["teslim"]["bicim"]
+
+    if sezgisel.get("gorev_turu") == "veri_cikarimi":
+        brief["gorev_turu"] = "veri_cikarimi"
+        brief.setdefault("teslim", {})["bicim"] = sezgisel["teslim"]["bicim"]
+        if sezgisel.get("kaynaklar"):
+            brief["kaynaklar"] = sezgisel["kaynaklar"]
+
+    if sezgisel.get("gorev_turu") == "otomasyon" and sezgisel["zamanlama"].get("var"):
+        brief["gorev_turu"] = "otomasyon"
+        brief["zamanlama"] = sezgisel["zamanlama"]
+        if re.search(r"\bpdf\b", norm):
+            brief.setdefault("teslim", {})["bicim"] = "pdf"
+
+    if kitap_istegi:
+        if sezgisel["bicim_istegi"].get("sayfa_sayisi") is not None:
+            bicim["sayfa_sayisi"] = sezgisel["bicim_istegi"]["sayfa_sayisi"]
+        if re.search(r"\ba[45]\b", norm):
+            bicim["sayfa_boyutu"] = sezgisel["bicim_istegi"]["sayfa_boyutu"]
+        if re.search(r"\bmavi\b", norm):
+            bicim["renk_temasi"] = sezgisel["bicim_istegi"]["renk_temasi"]
+
+    return brief
 
 
 def brief_cikar(istek: str, llm_fn=None) -> dict:
@@ -170,7 +259,7 @@ def brief_cikar(istek: str, llm_fn=None) -> dict:
             ham = llm_fn(sistem, f"İstek:\n{istek}\n\nNormalize:\n{norm}")
             brief, hatalar = brief_dogrula(ham)
             if brief and not hatalar:
-                return brief
+                return _istege_gore_brief_duzelt(brief, istek)
             # bir onarım denemesi
             if ham is not None:
                 ham2 = llm_fn(
@@ -179,7 +268,7 @@ def brief_cikar(istek: str, llm_fn=None) -> dict:
                 )
                 brief2, h2 = brief_dogrula(ham2)
                 if brief2 and not h2:
-                    return brief2
+                    return _istege_gore_brief_duzelt(brief2, istek)
         except Exception:
             pass
     return sezgisel_brief(istek)

@@ -2,7 +2,7 @@ import importlib, sys, traceback
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 fails = total = 0
-for modname in ("tests.test_2_12", "tests.test_baglanti", "tests.test_entegrasyon"):
+for modname in ("tests.test_2_12", "tests.test_baglanti", "tests.test_entegrasyon", "tests.test_kod_projesi", "tests.test_bos_proje"):
     try:
         mod = importlib.import_module(modname)
     except Exception as e:

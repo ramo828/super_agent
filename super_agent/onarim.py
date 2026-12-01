@@ -22,10 +22,21 @@ _KONUM_RE = re.compile(r"([\w./-]+\.\w{1,5}):(\d+)")
 
 
 def _dosya_bul(kok: Path, ad: str) -> Path | None:
+    kok = kok.resolve()
     p = Path(ad)
+    if p.is_absolute():
+        try:
+            p.resolve().relative_to(kok)
+        except ValueError:
+            return None
     for aday in (kok / p, kok / p.name):
-        if aday.is_file():
-            return aday
+        cozulen = aday.resolve()
+        try:
+            cozulen.relative_to(kok)
+        except ValueError:
+            continue
+        if cozulen.is_file():
+            return cozulen
     for q in kok.rglob(p.name):
         if q.is_file() and "build" not in q.relative_to(kok).parts:
             return q
@@ -112,9 +123,105 @@ def _yama_uygula(kok: Path, d: dict) -> tuple[bool, str]:
     return True, f"{ad} yamalandı"
 
 
+_DOSYA_ANAHTARLARI = ("dosya", "yol", "path", "dosya_yolu", "dosya_adi", "ad", "filename", "file", "name")
+_ICERIK_ANAHTARLARI = ("icerik", "içerik", "content", "kod", "code", "metin", "text", "body")
+_LISTE_ANAHTARLARI = ("duzeltmeler", "düzeltmeler", "dosyalar", "files", "degisiklikler", "değişiklikler", "yamalar", "changes")
+_FENCE_DOSYA_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:[#*>\-]+[ \t]*)?(?:dosya|file)?[: \t]*[`*]*([\w][\w./-]*\.\w{1,5})[`*]*[ \t]*:?[ \t]*\n```[\w+#-]*\n(.*?)\n```",
+    re.S | re.I)
+
+
+def _duzeltmeleri_cikar(veri, bos_proje: bool = False) -> list[dict]:
+    """Modelin farklı biçimlerdeki yanıtını [{dosya, islem, icerik|eski/yeni}] listesine çevirir (7B modeller anahtar adlarını değiştirir)."""
+    ham = None
+    if isinstance(veri, list):
+        ham = veri
+    elif isinstance(veri, dict):
+        for k in _LISTE_ANAHTARLARI:
+            if isinstance(veri.get(k), (list, dict)):
+                ham = veri[k]
+                break
+        if ham is None and any(k in veri for k in _DOSYA_ANAHTARLARI):
+            ham = [veri]
+    if isinstance(ham, dict):  # {"main.py": "kod", ...}
+        ham = [{"dosya": k, "icerik": v} for k, v in ham.items() if isinstance(v, str)]
+    out = []
+    for d in ham or []:
+        if not isinstance(d, dict):
+            continue
+        d = dict(d)
+        if not d.get("dosya"):
+            d["dosya"] = next((d[k] for k in _DOSYA_ANAHTARLARI if isinstance(d.get(k), str) and d[k].strip()), "")
+        if "icerik" not in d:
+            ic = next((d[k] for k in _ICERIK_ANAHTARLARI if isinstance(d.get(k), str)), None)
+            if ic is not None:
+                d["icerik"] = ic
+        if bos_proje and isinstance(d.get("icerik"), str):
+            d["islem"] = "yaz"  # boş projede yama anlamsız; yalnız dosya yazılır
+        if bos_proje and not (isinstance(d.get("icerik"), str) and d["icerik"].strip()):
+            continue
+        out.append(d)
+    return out
+
+
+def _metinden_dosyalar(metin: str) -> list[dict]:
+    """JSON gelmediyse: '<dosya adı>' satırı + ``` kod bloğu biçimini yakalar."""
+    return [{"dosya": ad, "islem": "yaz", "icerik": kod} for ad, kod in _FENCE_DOSYA_RE.findall(metin or "") if kod.strip()]
+
+
+def _sifirdan_yaz(spec: dict, kok: Path, istek: str, sonuc: dict) -> dict:
+    """Proje klasörü BOŞ: yama değil, isteği karşılayan dosyaları baştan yazdır. Önce JSON, olmazsa kod-bloğu biçimi."""
+    sistem = (
+        "Sen kıdemli bir yazılım mühendisisin. Proje klasörü BOŞ; kullanıcının isteğini karşılayan, ÇALIŞIR dosyaları yaz.\n"
+        "YALNIZCA şu JSON'u döndür:\n"
+        '{"aciklama":"ne yazdın (1 cümle)","duzeltmeler":[{"dosya":"main.py","islem":"yaz","icerik":"dosyanın TAM içeriği"}]}\n'
+        "KURALLAR: dosya yolu proje köküne göredir. Küçük istek = 1-3 dosya. Her dosyanın içeriği tam ve çalışır olsun; "
+        "yer tutucu ('...', TODO) yazma. Kullanıcının söylediği yığına KESİNLİKLE uy, istemediği çatı/dil ekleme. "
+        "Verilen özelliklerin HEPSİ uygulansın (ör. istenen her uç nokta/sayfa)."
+    )
+    ozellik = "; ".join(spec.get("ozellikler") or []) or "-"
+    user = (
+        f"KULLANICI İSTEĞİ: {istek[:800]}\nÖzellikler: {ozellik}\n"
+        f"Yığın: {', '.join(spec.get('yigin') or []) or '-'} | Kısıtlar: {'; '.join(spec.get('kisitlar') or []) or '-'}\n\n"
+        f"ORTAM:\n{ortam_ozeti()}\n\nPROJE KLASÖRÜ: {kok.name} (boş)"
+    )
+    duzeltmeler: list[dict] = []
+    try:
+        msg = ollama_chat(cfg.EXECUTOR_MODEL, [{"role": "system", "content": sistem}, {"role": "user", "content": user}],
+                          temperature=0.1, json_modu=True)
+        veri = json_cikar(msg.get("content") or "", (dict, list)) or {}
+        if isinstance(veri, dict):
+            sonuc["aciklama"] = str(veri.get("aciklama") or "")[:300]
+        duzeltmeler = _duzeltmeleri_cikar(veri, bos_proje=True)
+        if not duzeltmeler:
+            duzeltmeler = _metinden_dosyalar(msg.get("content") or "")
+    except Exception as e:
+        sonuc["basarisiz"].append(f"LLM hatası: {e}")
+    if not duzeltmeler:  # ikinci şans: JSON modu kapalı, dosya adı + kod bloğu
+        try:
+            sistem2 = (sistem.split("YALNIZCA")[0]
+                       + "Her dosya için önce satıra yalnızca dosya adını yaz, hemen altına ``` kod bloğunda TAM içeriği ver. Başka açıklama yazma.")
+            msg2 = ollama_chat(cfg.EXECUTOR_MODEL, [{"role": "system", "content": sistem2}, {"role": "user", "content": user}],
+                               temperature=0.1, json_modu=False)
+            duzeltmeler = _metinden_dosyalar(msg2.get("content") or "")
+            if duzeltmeler and not sonuc["aciklama"]:
+                sonuc["aciklama"] = "boş proje: dosyalar kod bloğundan yazıldı"
+        except Exception as e:
+            sonuc["basarisiz"].append(f"LLM hatası (2. deneme): {e}")
+    for d in duzeltmeler[:8]:
+        ok, mesaj = _yama_uygula(kok, d)
+        (sonuc["uygulanan"] if ok else sonuc["basarisiz"]).append(mesaj)
+    if not duzeltmeler and not sonuc["basarisiz"]:
+        sonuc["basarisiz"].append("model dosya içeriği üretmedi")
+    return sonuc
+
+
 def onar(spec: dict, kok: Path | str, dogrulama: dict, istek: str, tur: int = 1, onceki: list[str] | None = None) -> dict:
     """Bir onarım turu. Döner: {"uygulanan": [...], "basarisiz": [...], "aciklama": str, "model": str}"""
     kok = Path(kok)
+    if dogrulama.get("durum") == "bos_proje" or (kok.is_dir() and not any(kok.iterdir())):
+        kok.mkdir(parents=True, exist_ok=True)
+        return _sifirdan_yaz(spec, kok, istek, {"uygulanan": [], "basarisiz": [], "aciklama": "", "model": cfg.EXECUTOR_MODEL})
     hatalar = (dogrulama.get("hatalar") or "")[:3500]
     dosyalar = hata_dosyalari(kok, hatalar)
     baglam = []
@@ -152,11 +259,10 @@ def onar(spec: dict, kok: Path | str, dogrulama: dict, istek: str, tur: int = 1,
     except Exception as e:
         sonuc["basarisiz"].append(f"LLM hatası: {e}")
         return sonuc
-    veri = json_cikar(msg.get("content") or "", dict) or {}
-    sonuc["aciklama"] = str(veri.get("aciklama") or "")[:300]
-    for d in (veri.get("duzeltmeler") or [])[:8]:
-        if not isinstance(d, dict):
-            continue
+    veri = json_cikar(msg.get("content") or "", (dict, list)) or {}
+    if isinstance(veri, dict):
+        sonuc["aciklama"] = str(veri.get("aciklama") or "")[:300]
+    for d in _duzeltmeleri_cikar(veri)[:8]:
         ok, mesaj = _yama_uygula(kok, d)
         (sonuc["uygulanan"] if ok else sonuc["basarisiz"]).append(mesaj)
     return sonuc

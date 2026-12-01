@@ -150,6 +150,8 @@ def _e2e(senaryo):
     os.chdir(tmp)
     (tmp / "sessions").mkdir()
     cfg.PROJECT_ROOT = tmp
+    if hasattr(cfg, "WORKSPACE"):
+        cfg.WORKSPACE = tmp
     session.session_mgr.current_session_id = None
     session.session_mgr.history = []
     fake, sayac = _sahte_llm(senaryo)
@@ -162,6 +164,8 @@ def _e2e(senaryo):
     finally:
         os.chdir(eski_cwd)
         cfg.PROJECT_ROOT = eski_root
+        if hasattr(cfg, "WORKSPACE"):
+            cfg.WORKSPACE = eski_root
 
 
 def test_e2e_qt_yok_ortam_eksik_dongusuz():

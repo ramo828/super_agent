@@ -48,11 +48,11 @@ def _plan_ve_uygula(istek: str, onceki_baglam, proje_ozeti, hafiza_notlari, faz=
     ozetler, kayitlar, tum_ok = [], [], True
     for i, adim in enumerate(plan):
         print(f"{C.YELLOW}{C.B}[{i+1}/{len(plan)}]{C.R} {adim['aciklama'][:120]}")
-        ozet, basarili = adimi_uygula(adim, ozetler, spec=spec, kok=kok)
+        ozet, basarili = adimi_uygula(adim, ozetler, spec=spec, kok=kok, gorev=istek)
         if not basarili:  # 2.9.0: başarısız adım bir kez hata bağlamıyla yeniden denenir
             print(f"{C.YELLOW}[~]{C.R} {C.DIM}yeniden deneniyor: {ozet[:120]}{C.R}")
             adim2 = dict(adim, aciklama=f"{adim['aciklama']}\n[ÖNCEKİ DENEME BAŞARISIZ: {ozet[:300]}] Farklı/doğru şekilde uygula.")
-            ozet, basarili = adimi_uygula(adim2, ozetler, spec=spec, kok=kok)
+            ozet, basarili = adimi_uygula(adim2, ozetler, spec=spec, kok=kok, gorev=istek)
         ozetler.append(ozet)
         kayitlar.append({"aciklama": adim["aciklama"], "ozet": ozet[:500], "basarili": basarili})
         if not basarili:
@@ -265,8 +265,17 @@ def super_agent(kullanici_istegi: str) -> str:
     print(f"{C.DIM}    anlama={spec.get('kaynak')} zincir={zincir} proje={spec.get('proje_adi')} "
           f"yığın={spec.get('yigin')} internet={spec.get('internet_arama')}{C.R}")
 
+    # 2.16: merkezi ad + workspace
+    try:
+        from .anlayici import proje_adi_belirle
+        ad_info = proje_adi_belirle(kullanici_istegi, spec)
+        if ad_info.get("ad"):
+            spec["proje_adi"] = ad_info["ad"]
+            print(f"{C.DIM}    proje_ad={ad_info['ad']} gerekce={ad_info.get('gerekce')}{C.R}")
+    except Exception as _e:
+        print(f"{C.DIM}    proje_adi_belirle atlandi: {_e}{C.R}")
     proje_adi = spec.get("proje_adi") or (anlayici.aktif_proje_oku().get("ad") if "proje_yaz" not in zincir else None)
-    kok_yol = (cfg.PROJECT_ROOT / proje_adi) if proje_adi else None
+    kok_yol = ((getattr(cfg, 'WORKSPACE', cfg.PROJECT_ROOT) / proje_adi) if proje_adi else None)
     kok = str(kok_yol) if kok_yol else None
     kayitlar, dogrulama, tum_ok, birikim = [], None, True, []
 
