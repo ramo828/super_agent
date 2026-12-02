@@ -1,4 +1,4 @@
-# Super Agent 2.20.0
+# Super Agent 2.21.0
 
 ## 2.21.0 Algorithm Workshop
 
@@ -18,7 +18,7 @@ python3 tests/run_tests.py
 ```
 
 ## 2.20
-- `SUPER_AGENT_PERMISSION_MODE` varsayılanı `ask` değeridir; etkileşimsiz çalıştırmada onay isteyen eylemler reddedilir. `read-only` tüm değişiklikleri engeller, `auto-edit` yalnızca workspace içi dosya yazımına izin verir, `full-auto` ise komutları sandbox içinde ve ağ kapalı çalıştırır; yalnızca sınırlandırılmış kamu web araçları ağ kullanabilir.
+- `SUPER_AGENT_PERMISSION_MODE` varsayılanı `ask` değeridir; etkileşimsiz çalıştırmada onay isteyen eylemler reddedilir. `read-only` tüm değişiklikleri engeller, `auto-edit` yalnızca workspace içi dosya yazımına izin verir, `workspace-auto` yalnızca run-owned geçici görev alanına yazma ve sandbox'lı yerel doğrulama komutlarını açar, `full-auto` ise sandbox içindeki komutları ve sınırlandırılmış kamu web araçlarını açar. Ağ/sistem/yıkıcı işlemler `workspace-auto` ile açılmaz. Görev alanı dışındaki yazmalar ve harici veriden sonra doğan eylemler onay kapısında kalır.
 - Harici web/HTTP/indirme/araştırma/tarayıcı çıktısı güvenilmeyen veri olarak işaretlenir. Bu çıktıdan sonra dosya, komut, sistem veya yeni ağ eylemleri taze insan onayı ister; oturum/kalıcı izin listesi ve `full-auto` bunu atlayamaz. Etkileşimsiz kullanımda eylem reddedilir. Metin tabanlı araç çağrısı ayrıştırması herhangi bir araç sonucu geldikten sonra kapanır; sonraki araçlar yalnızca Ollama'nın yapılandırılmış `tool_calls` alanından kabul edilir.
 - Ollama isteklerinin yeniden denemeleri tek bir toplam zaman aşımı bütçesini paylaşır (`SUPER_AGENT_TIMEOUT`, varsayılan 360 saniye); Executor çağrıları kalan adım süresinden daha uzun beklemez.
 - Komut, arka plan süreci ve debugger altında çalıştırılan kod Linux'ta `bubblewrap` (`bwrap`) gerektirir. Sandbox yoksa yürütme kapalı kalır; tüm host kökü bağlanmaz, yalnızca salt-okunur sistem runtime dizinleri görünür, host `/etc`, `/var`, `/home`, `/root`, `/tmp` ve `/run` izole edilir; ağ namespace'i kapalıdır. Debugger hedefleri `SUPER_AGENT_WORKSPACE` içinde olmalıdır. Sır içeren ortam değişkenleri aktarılmaz, agent kaynak kodu salt-okunur bağlanır ve workspace içindeki bilinen `.env`/anahtar/kimlik bilgisi yolları hem dosya yolu denetiminde reddedilir hem alt süreçlere maskelenir. Tanınmayan sır biçimleri için bu tam DLP garantisi değildir. `SUPER_AGENT_WORKSPACE` çalışma alanını açıkça belirler.
@@ -59,6 +59,15 @@ python3 tests/run_tests.py
 - Task progress shows elapsed time, phase/step, and verification status. Private model reasoning is not printed; visible plans and tool results are shown instead.
 - Research planning creates English search questions first and keeps local-language queries as fallbacks. It does not automatically download models or tools.
 - Image analysis is available through local vision models; image generation uses code-based SVG/library assets when available. No diffusion image-generation model is assumed or downloaded.
+
+## 2.21
+- Dosya çıktısı açıkça istenen görevler `TaskContract` ile ölçülebilir biçimde doğrulanır: dosyanın çalışma sırasında oluşturulması/güncellenmesi, uzantı, biçim imzası ve desteklenen PNG boyutları. İstenen dosya yalnızca helper kodu yazılarak tamamlanmış sayılmaz. Belirtilen yol workspace dışındaysa agent onu okumaz/yazmaz.
+- Görsel/dosya görevlerinin yardımcı kodu `.super_agent_tasks/<run_id>/` altında tutulur. Komutlar bubblewrap içinde; workspace salt-okunur, yalnızca run-owned görev dizini yazılabilir olur. Doğrulanmış çıktı workspace içindeki `artifacts/` dizinine (veya istenen güvenli yola) yayımlanır; geçici dizin görev sonunda temizlenir. Süreç ani sonlanırsa yalnız geçerli ownership marker'ı olan, PID'si artık çalışmayan görev dizinleri `--clean --yes` kapsamına girer.
+- Genel görevlerde `runs/<run_id>/task_state.json`, `progress.json`, `artifact_manifest.json` ve olay günlüğü ilerleme/sonuç kanıtını tutar. Kullanıcı metninin run store'a yazılan özetinde mevcut redaksiyon uygulanır. Bu kayıtlar `runs/` içinde kalıcıdır; genel temizleme komutu açıkça seçildiğinde kaldırılır.
+- Oturum bağlamı `SUPER_AGENT_CONTEXT_CHARS_MAX` bütçesini aşınca eski turları kısa, güncelliği belirsiz özet halinde taşır ve son mesajlara öncelik verir. Bu deterministik compaction, gizli muhakemeyi üretmez/kaydetmez; büyük ham araç çıktıları için ayrıca dosya referansı kullanın.
+- Skill JSON'ları `success_criteria`, `tools`, `excludes` ve `priority` alanlarını saklar. Seçilen skill'in kriterleri prompt'a eklenir; kayıtlı araç isimleri executor'a eklenir ve faz güvenlik filtrelerinden geçer. `/skills ekle` ve `skill_ekle` bu alanları alabilir. Skill talimatları yine yalnızca deklaratif metindir.
+- DAG yürütücüsü node başlangıç/tamamlanma/bloklanma geçişlerini callback ile checkpoint edebilir; orchestrator her geçişte `graph.json` ve log yazar. Retry yalnız açıkça geçici olarak işaretlenen hatalarda yapılır; aynı hata imzası tekrar ederse node bloke olur.
+- `python -m eval.dev_runner` yerel deterministik katalog/algoritma kontrolleridir, gerçek model görev başarı yüzdesi değildir. `python -m eval.heldout` de yalnız algoritma oracle testidir; agent kalite skorunu veya 90+ görev başarısını kanıtlamaz.
 
 ## 2.16
 - `proje_adi_belirle`: açık ad / konu slug / yığın_özellik; "adi" stopword; çakışmada `_2`

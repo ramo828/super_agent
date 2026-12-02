@@ -1,6 +1,7 @@
 """Scoped cleanup for transient sessions, run outputs, and Python bytecode caches."""
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -52,6 +53,35 @@ def _cache_directories(root: Path) -> list[Path]:
     return found
 
 
+def _orphan_task_directories(root: Path) -> list[Path]:
+    parent = root / ".super_agent_tasks"
+    if parent.is_symlink() or not parent.is_dir():
+        return []
+    targets = []
+    for candidate in sorted(parent.iterdir()):
+        if candidate.is_symlink() or not candidate.is_dir() or not re.fullmatch(r"[0-9a-f]{32}", candidate.name):
+            continue
+        marker = candidate / ".super-agent-owned.json"
+        if marker.is_symlink() or not marker.is_file():
+            continue
+        try:
+            owner = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        pid = owner.get("pid") if isinstance(owner, dict) and owner.get("run_id") == candidate.name else None
+        if not isinstance(pid, int) or pid <= 0:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            targets.append(candidate)
+        except PermissionError:
+            continue
+        else:
+            continue
+    return targets
+
+
 def _remove_entry(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
@@ -97,7 +127,13 @@ def cleanup_transient_data(*, dry_run: bool = True, root: Path | None = None) ->
         if _inside(path, project_root)
         and not any(_inside(path, run_path.resolve()) for run_path in run_targets)
     ]
-    targets = session_targets + run_targets + cache_targets
+    task_workspace = (
+        project_root
+        if root is not None
+        else Path(config.WORKSPACE).expanduser().resolve()
+    )
+    task_targets = _orphan_task_directories(task_workspace)
+    targets = session_targets + run_targets + task_targets + cache_targets
     if not dry_run:
         for path in targets:
             _remove_entry(path)
@@ -106,6 +142,7 @@ def cleanup_transient_data(*, dry_run: bool = True, root: Path | None = None) ->
         "dry_run": dry_run,
         "session_files": [str(path) for path in session_targets],
         "run_entries": [str(path) for path in run_targets],
+        "orphan_task_dirs": [str(path) for path in task_targets],
         "pycache_dirs": [str(path) for path in cache_targets],
         "preserved_session_data": list(PRESERVED_SESSION_FILES),
         "removed": 0 if dry_run else len(targets),

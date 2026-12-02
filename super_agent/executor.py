@@ -572,6 +572,17 @@ def adimi_uygula(
     if matematik:
         ekstra += ("matematik",)
     secili_araclar = araclari_sec(aciklama, TOOLS, GRUP_HARITASI, ekstra_gruplar=ekstra)
+    skill_tools = set((spec or {}).get("skill_tools") or [])
+    secili_adlar = {
+        sema.get("function", {}).get("name")
+        for sema in secili_araclar
+    }
+    if skill_tools:
+        for sema in TOOLS:
+            name = sema.get("function", {}).get("name")
+            if name in skill_tools and name in TOOL_MAP and name not in secili_adlar:
+                secili_araclar.append(sema)
+                secili_adlar.add(name)
     if not _uzun_surec_adimi(aciklama):
         surec_araclari = {"surec_baslat", "surec_log", "surec_durum", "surec_durdur", "surec_girdi_gonder"}
         secili_araclar = [

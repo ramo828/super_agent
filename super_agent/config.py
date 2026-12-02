@@ -54,6 +54,7 @@ if os.getenv("SUPER_AGENT_TEK_MODEL") == "1":
 # kod dosyalarının ortasında kesilmesine yol açıyordu. llm.ollama_chat gerekirse NUM_CTX_MAKS'a kadar büyütür.
 NUM_CTX = int(os.getenv("SUPER_AGENT_NUM_CTX", "8192"))
 NUM_CTX_MAKS = int(os.getenv("SUPER_AGENT_NUM_CTX_MAKS", "16384"))
+CONTEXT_CHARS_MAX = int(os.getenv("SUPER_AGENT_CONTEXT_CHARS_MAX", str(max(4096, NUM_CTX * 2))))
 NUM_PREDICT = int(os.getenv("SUPER_AGENT_NUM_PREDICT", "4096"))
 KEEP_ALIVE = os.getenv("SUPER_AGENT_KEEP_ALIVE", "30m")
 VISION_MODEL = os.getenv("SUPER_AGENT_VISION_MODEL", "")  # boşsa otomatik seçim

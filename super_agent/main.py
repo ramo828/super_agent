@@ -36,7 +36,16 @@ class C:
         R = B = DIM = CYAN = GREEN = YELLOW = RED = MAGENTA = BLUE = WHITE = ""
 
 
-def _plan_ve_uygula(istek: str, onceki_baglam, proje_ozeti, hafiza_notlari, faz=None, spec=None, kok=None):
+def _plan_ve_uygula(
+    istek: str,
+    onceki_baglam,
+    proje_ozeti,
+    hafiza_notlari,
+    faz=None,
+    spec=None,
+    kok=None,
+    task_root: Path | None = None,
+):
     etiket = f" [{faz}]" if faz else ""
     print(f"{C.CYAN}[*]{C.R} Plan{etiket} ({C.DIM}{cfg.PLANNER_MODEL}{C.R})")
     plan = plan_olustur(istek, onceki_baglam=onceki_baglam, proje_ozeti=proje_ozeti,
@@ -48,13 +57,24 @@ def _plan_ve_uygula(istek: str, onceki_baglam, proje_ozeti, hafiza_notlari, faz=
         print(f"{C.DIM}    {i}. {a.get('aciklama', '')[:110]}{C.R}")
 
     ozetler, kayitlar, tum_ok = [], [], True
+    execution_root = kok or (str(task_root) if task_root else None)
+
+    def uygula(adim):
+        if task_root:
+            from .task_context import task_scope
+            with task_scope(task_root):
+                return adimi_uygula(
+                    adim, ozetler, spec=spec, kok=execution_root, gorev=istek,
+                )
+        return adimi_uygula(adim, ozetler, spec=spec, kok=execution_root, gorev=istek)
+
     for i, adim in enumerate(plan):
         print(f"{C.YELLOW}{C.B}[{i+1}/{len(plan)}]{C.R} {adim['aciklama'][:120]}")
-        ozet, basarili = adimi_uygula(adim, ozetler, spec=spec, kok=kok, gorev=istek)
+        ozet, basarili = uygula(adim)
         if not basarili and _adim_tekrar_deneme_guvenli_mi(adim, faz):
             print(f"{C.YELLOW}[~]{C.R} {C.DIM}salt-okunur araştırma yeniden deneniyor: {ozet[:120]}{C.R}")
             adim2 = dict(adim, aciklama=f"{adim['aciklama']}\n[ÖNCEKİ DENEME BAŞARISIZ: {ozet[:300]}] Farklı/doğru şekilde uygula.")
-            ozet, basarili = adimi_uygula(adim2, ozetler, spec=spec, kok=kok, gorev=istek)
+            ozet, basarili = uygula(adim2)
         ozetler.append(ozet)
         ozet_limiti = 1600 if faz == "arastirma" else 500
         kayitlar.append({"aciklama": adim["aciklama"], "ozet": ozet[:ozet_limiti], "basarili": basarili})
@@ -335,6 +355,50 @@ def _super_agent_run(kullanici_istegi: str) -> str:
         session_mgr.save()
         return yanit
 
+    from .artifacts import TaskContract, snapshot_outputs
+    contract = TaskContract.from_request(kullanici_istegi)
+    workspace_root = None
+    before_outputs = {}
+    task_root = None
+    task_run = None
+    task_run_id = None
+    if contract:
+        from .sandbox import workspace_root as get_workspace_root
+        from .run_store import RunStore
+        workspace_root = get_workspace_root()
+        before_outputs = snapshot_outputs(workspace_root)
+        code_requested = bool(re.search(
+            r"\b(?:source\s+code|python\s+code|write\s+(?:a\s+)?(?:script|program|code)|"
+            r"kod\s+yaz|betik\s+yaz|script\s+yaz|program\s+yaz)\b",
+            kullanici_istegi,
+            re.I,
+        ))
+        if not code_requested:
+            from .task_context import activate_task_root, create_task_root
+            task_run_id, task_root = create_task_root(workspace_root)
+            activate_task_root(task_root)
+            task_run = RunStore(run_id=task_run_id)
+        else:
+            task_run = RunStore()
+            task_run_id = task_run.run_id
+        safe_goal = learner._redact_value({"goal": kullanici_istegi}).get("goal", "")
+        task_run.task_state_yaz({
+            "schema_version": 1,
+            "run_id": task_run_id,
+            "status": "running",
+            "phase": "understand",
+            "goal_summary": str(safe_goal)[:500],
+            "contract": contract.to_dict(),
+            "decisions": [],
+            "open_tasks": ["produce requested output", "validate and deliver output"],
+            "failure_signatures": [],
+            "updated_at": time.time(),
+        })
+        task_run.progress_yaz({
+            "phase": "understand",
+            "completed": [],
+            "open_tasks": ["produce requested output", "validate and deliver output"],
+        })
     from . import skill_manager
     try:
         skills = skill_manager.select_skills(kullanici_istegi)
@@ -344,12 +408,31 @@ def _super_agent_run(kullanici_istegi: str) -> str:
     skill_prompt = skill_manager.prompt_context(skills)
     if skills:
         print(f"{C.DIM}    skills={', '.join(skill['name'] for skill in skills)}{C.R}")
+    spec["skill_tools"] = sorted({
+        tool
+        for skill in skills
+        for tool in skill.get("tools") or []
+    })
+    if task_run:
+        task_run.task_state_yaz({
+            **(task_run.task_state_oku() or {}),
+            "selected_skills": [skill["name"] for skill in skills],
+            "skill_success_criteria": {
+                skill["name"]: skill.get("success_criteria") or []
+                for skill in skills
+            },
+            "updated_at": time.time(),
+        })
 
     zincir = list(spec.get("fazlar") or []) or ["arastirma"]
+    if task_root:
+        zincir = ["proje_yaz"]
     print(f"{C.DIM}    anlama={spec.get('kaynak')} zincir={zincir} proje={spec.get('proje_adi')} "
           f"yığın={spec.get('yigin')} internet={spec.get('internet_arama')}{C.R}")
 
     proje_fazi = any(f in zincir for f in ("proje_yaz", "duzenle", "test_ve_debug"))
+    if task_root:
+        proje_fazi = False
     if proje_fazi:
         try:
             from .anlayici import proje_adi_belirle
@@ -371,6 +454,20 @@ def _super_agent_run(kullanici_istegi: str) -> str:
         istek_f = _faz_istek(faz, kullanici_istegi, "\n".join(birikim[-6:]))
         if skill_prompt:
             istek_f += "\n\n" + skill_prompt
+        if contract:
+            istek_f += "\n\n" + contract.prompt(task_root=task_root)
+        if task_run:
+            task_run.task_state_yaz({
+                **(task_run.task_state_oku() or {}),
+                "status": "running",
+                "phase": faz,
+                "updated_at": time.time(),
+            })
+            task_run.progress_yaz({
+                "phase": faz,
+                "completed": [item.get("aciklama", "") for item in kayitlar[-10:]],
+                "open_tasks": [f"complete phase: {faz}", "validate and deliver output"],
+            })
         if faz == "arastirma":
             from .research import is_legal_request, legal_queries, plan_queries
             query_plan = plan_queries(kullanici_istegi, cfg.PLANNER_MODEL)
@@ -413,17 +510,57 @@ def _super_agent_run(kullanici_istegi: str) -> str:
             birikim.append((dogrulama or {}).get("hatalar") or "test ok")
             continue
 
-        _, k, ok = _plan_ve_uygula(istek_f, onceki_baglam, proje_ozeti_metni(), haf, faz=planner_faz, spec=spec, kok=kok)
+        _, k, ok = _plan_ve_uygula(
+            istek_f,
+            onceki_baglam,
+            proje_ozeti_metni(),
+            haf,
+            faz=planner_faz,
+            spec=spec,
+            kok=kok,
+            task_root=task_root,
+        )
         kayitlar.extend(k)
         tum_ok = tum_ok and ok
         birikim.extend(x["ozet"] for x in k[-3:])
 
         if faz in ("proje_yaz", "duzenle") and kok_yol and kok_yol.is_dir():
             anlayici.aktif_proje_yaz(proje_adi, kok, spec.get("yigin"), kullanici_istegi)
-        if faz in ("proje_yaz", "duzenle") and "test_ve_debug" not in zincir:
+        if faz in ("proje_yaz", "duzenle") and "test_ve_debug" not in zincir and not task_root:
             print(f"{C.DIM}[*] Temel derleme kontrolü (otomatik){C.R}")
             dogrulama, ok2 = _self_healing(kullanici_istegi, proje_adi, onceki_baglam, kayitlar, derin=False, spec=spec, kok=kok)
             tum_ok = tum_ok and (ok2 or (dogrulama or {}).get("durum") == "ortam_eksik")
+
+    artifact_report = None
+    if contract and workspace_root and task_run:
+        from .artifacts import publish_outputs, validate_outputs
+        task_run.task_state_yaz({
+            **(task_run.task_state_oku() or {}),
+            "status": "running",
+            "phase": "validate",
+            "updated_at": time.time(),
+        })
+        task_run.progress_yaz({
+            "phase": "validate",
+            "completed": [item.get("aciklama", "") for item in kayitlar[-10:]],
+            "open_tasks": ["validate and deliver output"],
+        })
+        artifact_report = validate_outputs(
+            contract,
+            workspace_root,
+            before_outputs,
+            task_root=task_root,
+        )
+        if artifact_report.get("basarili"):
+            artifact_report = publish_outputs(
+                artifact_report,
+                contract,
+                workspace_root,
+                task_run_id or task_run.run_id,
+            )
+        task_run.artifact_manifest_yaz(artifact_report)
+        if not artifact_report.get("basarili"):
+            tum_ok = False
 
     dogrulandi = bool(dogrulama and dogrulama.get("basarili"))
     kok_p = Path(dogrulama["proje"]) if dogrulama and dogrulama.get("proje") else kok_yol
@@ -452,6 +589,12 @@ def _super_agent_run(kullanici_istegi: str) -> str:
             sonuc = f"Tamamlanamadı — adım başarısız oldu:\n{son[:uzunluk]}"
     if dogrulama and dogrulama.get("uyarilar"):
         sonuc += "\nUyarılar: " + "; ".join(dogrulama["uyarilar"][:3])
+    if artifact_report:
+        if artifact_report.get("basarili"):
+            yollar = [item["path"] for item in artifact_report.get("artifacts") or []]
+            sonuc += "\nDoğrulanmış çıktı: " + ", ".join(yollar)
+        else:
+            sonuc += "\nArtifact doğrulaması başarısız: " + "; ".join(artifact_report.get("hatalar") or ["bilinmeyen hata"])
 
     session_mgr.add_turn("assistant", sonuc, {
         "basarili": tum_ok, "zincir": zincir, "adimlar": kayitlar[:50],
@@ -459,7 +602,30 @@ def _super_agent_run(kullanici_istegi: str) -> str:
     })
     session_mgr.save()
     learner.gorev_ogren(kullanici_istegi, sonuc, kayitlar, tum_ok, time.time() - t_bas, session_mgr.current_session_id,
-                        dogrulandi=dogrulandi or not dogrulama)
+                        dogrulandi=dogrulandi)
+    if learner._aktif() and skills and (not tum_ok or dogrulandi or (artifact_report and artifact_report.get("basarili"))):
+        skill_outcome = bool(tum_ok and (dogrulandi or (artifact_report and artifact_report.get("basarili"))))
+        for selected_skill in skills:
+            kb.olcum_ekle(f"skill:{selected_skill['name']}", "task", time.time() - t_bas, skill_outcome)
+    if task_run:
+        final_status = "completed" if tum_ok and (not artifact_report or artifact_report.get("basarili")) else "failed"
+        task_run.task_state_yaz({
+            **(task_run.task_state_oku() or {}),
+            "status": final_status,
+            "phase": "deliver" if final_status == "completed" else "blocked",
+            "artifacts": (artifact_report or {}).get("artifacts") or [],
+            "open_tasks": [] if final_status == "completed" else (artifact_report or {}).get("hatalar") or ["task verification failed"],
+            "updated_at": time.time(),
+        })
+        task_run.progress_yaz({
+            "phase": "deliver" if final_status == "completed" else "blocked",
+            "completed": [item.get("aciklama", "") for item in kayitlar[-10:]],
+            "open_tasks": [] if final_status == "completed" else (artifact_report or {}).get("hatalar") or ["task verification failed"],
+        })
+    if task_root and task_root.exists():
+        from .task_context import cleanup_task_root, deactivate_task_root
+        cleanup_task_root(task_root, workspace_root)
+        deactivate_task_root()
     return sonuc
 
 
@@ -487,6 +653,14 @@ def super_agent(kullanici_istegi: str) -> str:
     try:
         return _super_agent_run(kullanici_istegi)
     finally:
+        from .task_context import current_task_root, cleanup_task_root, deactivate_task_root
+        pending_root = current_task_root()
+        if pending_root and pending_root.exists():
+            try:
+                cleanup_task_root(pending_root)
+            except (OSError, ValueError) as exc:
+                print(f"{C.YELLOW}[!] Geçici görev klasörü temizlenemedi: {exc}{C.R}")
+        deactivate_task_root()
         stop.set()
         if ticker.is_alive():
             ticker.join(timeout=1)
@@ -510,22 +684,37 @@ def komut_isle(user_input: str) -> bool:
         sub = parts[0].lower() if parts else ""
         remainder = parts[1] if len(parts) > 1 else ""
         if sub in ("ekle", "add"):
-            fields = [part.strip() for part in remainder.split("|", 3)]
-            if len(fields) != 4:
-                print("Kullanım: /skills ekle ad | açıklama | tetikleyici1,tetikleyici2 | talimat")
+            fields = [part.strip() for part in remainder.split("|", 7)]
+            if len(fields) not in (4, 8):
+                print("Kullanım: /skills ekle ad | açıklama | tetikleyiciler | talimat "
+                      "[| araçlar | başarı ölçütleri | hariç tutulanlar | öncelik]")
             else:
-                path = skill_manager.add_skill(
-                    fields[0], fields[1], [word.strip() for word in fields[2].split(",") if word.strip()], fields[3],
-                )
-                print(f"Skill kaydedildi (JSON talimatı, kod çalıştırılmaz): {path}")
+                try:
+                    path = skill_manager.add_skill(
+                        fields[0], fields[1],
+                        [word.strip() for word in fields[2].split(",") if word.strip()],
+                        fields[3],
+                        tools=[word.strip() for word in fields[4].split(",") if word.strip()] if len(fields) == 8 else None,
+                        success_criteria=[word.strip() for word in fields[5].split(";") if word.strip()] if len(fields) == 8 else None,
+                        excludes=[word.strip() for word in fields[6].split(",") if word.strip()] if len(fields) == 8 else None,
+                        priority=int(fields[7]) if len(fields) == 8 else 0,
+                    )
+                except (ValueError, FileExistsError) as exc:
+                    print(f"Skill kaydedilemedi: {exc}")
+                else:
+                    print(f"Skill kaydedildi (JSON talimatı, kod çalıştırılmaz): {path}")
         else:
             query = remainder if sub == "ara" else arg
             matches = skill_manager.search_skills(query)
             if not matches:
                 print("Eşleşen skill yok.")
             for skill in matches:
-                print(f"- {skill['name']} [{skill['source']}]: {skill['description']}")
+                print(f"- {skill['name']} [{skill['source']}, priority={skill.get('priority', 0)}]: {skill['description']}")
                 print(f"  Araçlar: {', '.join(skill.get('tools') or []) or '-'}")
+                print(f"  Başarı ölçütleri: {'; '.join(skill.get('success_criteria') or []) or '-'}")
+                metrics = kb.olcum_ozeti(f"skill:{skill['name']}")
+                if metrics["adet"]:
+                    print(f"  Son görevlerde doğrulanmış başarı: {metrics['son_basari']:.0%} ({metrics['adet']} ölçüm)")
     elif komut == "/egitim":
         from . import finetune
         parts = arg.split(maxsplit=1)

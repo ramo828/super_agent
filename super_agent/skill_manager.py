@@ -53,7 +53,12 @@ BUILTIN_SKILLS = (
         "description": "Analyze images and create simple vector or code-generated assets where supported.",
         "triggers": ["resim", "görsel", "gorsel", "image", "icon", "svg", "illustration"],
         "tools": ["resim_analiz_et", "ekran_goruntusu_al", "dosya_yaz", "komut_calistir"],
-        "instructions": "Use the vision tool for image analysis. For image creation, use SVG or a locally available image library if suitable; do not claim a diffusion/image-generation model is installed unless one is detected.",
+        "instructions": "For image creation, produce the requested image file, not just a generator script. Render it in the task workspace, validate the file signature and requested dimensions, report the final path, and keep generator code only in the temporary task workspace. Do not claim a diffusion model is installed unless detected.",
+        "success_criteria": [
+            "The requested image file exists and has a valid image signature.",
+            "Requested dimensions match the validated output dimensions.",
+            "The final image path is delivered and temporary generator code is removed.",
+        ],
     },
     {
         "name": "scheduling",
@@ -198,23 +203,40 @@ def _validate_skill(skill: object, source: str) -> dict:
     tools = skill.get("tools", [])
     if not isinstance(tools, list) or not all(isinstance(item, str) for item in tools):
         raise ValueError(f"{source}: tools metin listesi olmalı")
+    if len(tools) > 40:
+        raise ValueError(f"{source}: en fazla 40 araç adı olabilir")
+    excludes = skill.get("excludes", [])
+    if not isinstance(excludes, list) or len(excludes) > 12:
+        raise ValueError(f"{source}: excludes 0-12 tetikleyici olmalı")
+    if not all(isinstance(item, str) and 1 <= len(item.strip()) <= 80 for item in excludes):
+        raise ValueError(f"{source}: excludes girdileri 1-80 karakterlik metin olmalı")
+    priority = skill.get("priority", 0)
+    if isinstance(priority, bool) or not isinstance(priority, int) or not 0 <= priority <= 100:
+        raise ValueError(f"{source}: priority 0-100 arası tam sayı olmalı")
+    criteria = skill.get("success_criteria")
+    if criteria is None:
+        criteria = [
+            "İstenen sonuç çalışma kanıtıyla doğrulanır",
+            "Kapsam ve güvenlik sınırlarına uyulur",
+            "Başarısız durumda uydurma yapılmaz",
+        ]
+    if (
+        not isinstance(criteria, list)
+        or len(criteria) > 8
+        or not all(isinstance(item, str) and 1 <= len(item.strip()) <= 300 for item in criteria)
+    ):
+        raise ValueError(f"{source}: success_criteria 0-8 adet, 1-300 karakterlik metin olmalı")
     result = {
         "name": name,
         "description": description.strip(),
         "triggers": [item.strip() for item in triggers],
         "tools": tools,
         "instructions": instructions.strip(),
+        "excludes": [item.strip() for item in excludes],
+        "priority": priority,
+        "success_criteria": [item.strip() for item in criteria],
         "source": source,
     }
-    criteria = skill.get("success_criteria")
-    if isinstance(criteria, list):
-        result["success_criteria"] = [str(item).strip() for item in criteria if str(item).strip()]
-    else:
-        result["success_criteria"] = [
-            "Geçerli girdi ve beklenen çıktı doğrulanır",
-            "Kapsam dışı ve yıkıcı eylemler reddedilir",
-            "Sonuç kanıt ve doğrulama bilgisiyle raporlanır",
-        ]
     return result
 
 
@@ -242,13 +264,24 @@ def all_skills(directory: Path | None = None) -> list[dict]:
             "Kapsam, onay ve güvenlik sınırlarına uyur",
             "Başarısız/uygulanamayan durumda uydurma yapmaz",
         ])
-    return skills + user_skills(directory)
+    return [_validate_skill(skill, str(skill.get("source") or "builtin")) for skill in skills] + user_skills(directory)
 
 
 def add_skill(name: str, description: str, triggers: list[str], instructions: str,
-              directory: Path | None = None) -> Path:
+              directory: Path | None = None, *, tools: list[str] | None = None,
+              success_criteria: list[str] | None = None, excludes: list[str] | None = None,
+              priority: int = 0) -> Path:
+    if tools:
+        from .tools import TOOL_MAP
+        unknown = sorted(set(tools) - TOOL_MAP.keys())
+        if unknown:
+            raise ValueError(f"Kayıtsız araç adları: {', '.join(unknown)}")
     payload = _validate_skill(
-        {"name": name, "description": description, "triggers": triggers, "instructions": instructions},
+        {
+            "name": name, "description": description, "triggers": triggers, "instructions": instructions,
+            "tools": tools or [], "success_criteria": success_criteria,
+            "excludes": excludes or [], "priority": priority,
+        },
         "new skill",
     )
     root = Path(directory or config.SKILLS_DIR)
@@ -256,8 +289,20 @@ def add_skill(name: str, description: str, triggers: list[str], instructions: st
     target = root / f"{payload['name']}.json"
     if target.exists() or any(item["name"] == payload["name"] for item in BUILTIN_SKILLS):
         raise FileExistsError(f"Skill zaten var: {payload['name']}")
-    target.write_text(json.dumps({key: payload[key] for key in ("name", "description", "triggers", "instructions")},
-                                 ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    target.write_text(
+        json.dumps(
+            {
+                key: payload[key]
+                for key in (
+                    "name", "description", "triggers", "instructions", "tools",
+                    "success_criteria", "excludes", "priority",
+                )
+            },
+            ensure_ascii=False,
+            indent=2,
+        ) + "\n",
+        encoding="utf-8",
+    )
     return target
 
 
@@ -277,11 +322,18 @@ def select_skills(request: str, directory: Path | None = None, limit: int = 3) -
     selected = []
     for skill in all_skills(directory):
         triggers = [_normalize(trigger) for trigger in skill["triggers"]]
-        score = sum(1 for trigger in triggers if trigger and re.search(rf"(?<!\w){re.escape(trigger)}(?!\w)", text))
+        excludes = [_normalize(trigger) for trigger in skill.get("excludes") or []]
+        if any(trigger and re.search(rf"(?<!\w){re.escape(trigger)}(?!\w)", text) for trigger in excludes):
+            continue
+        matched = {
+            trigger for trigger in triggers
+            if trigger and re.search(rf"(?<!\w){re.escape(trigger)}(?!\w)", text)
+        }
+        score = sum(min(5, len(trigger.split())) for trigger in matched)
         if score:
-            selected.append((score, skill))
-    selected.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
-    return [skill for _, skill in selected[:max(0, limit)]]
+            selected.append((skill.get("priority", 0), score, skill))
+    selected.sort(key=lambda pair: (-pair[0], -pair[1], pair[2]["name"]))
+    return [skill for _, _, skill in selected[:max(0, limit)]]
 
 
 def prompt_context(skills: list[dict]) -> str:
@@ -292,8 +344,10 @@ def prompt_context(skills: list[dict]) -> str:
     ]
     for skill in skills:
         tools = ", ".join(skill.get("tools") or [])
+        criteria = "; ".join(skill.get("success_criteria") or [])
         sections.append(
-            f"- {skill['name']}: {skill['instructions'][:1200]}"
+            f"- {skill['name']} (priority={skill.get('priority', 0)}): {skill['instructions'][:1600]}"
             + (f" Mevcut araç adayları: {tools}." if tools else "")
+            + (f" Başarı ölçütleri: {criteria}." if criteria else "")
         )
-    return "\n".join(sections)[:5000]
+    return "\n".join(sections)[:8000]

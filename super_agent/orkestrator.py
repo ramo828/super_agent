@@ -202,7 +202,11 @@ def dugum_calistir_fabrikasi(
                     try:
                         ham = llm_fn(sys_p, user_p)
                     except Exception as e:
-                        return False, {"hata": f"yazım LLM hatası: {e}", "kod": "LLM_HATA"}
+                        return False, {
+                            "hata": f"yazım LLM hatası: {e}",
+                            "kod": "LLM_HATA",
+                            "retryable": isinstance(e, (TimeoutError, ConnectionError)),
+                        }
                     if isinstance(ham, dict):
                         md = str(ham.get("metin") or ham.get("content") or "")
                     else:
@@ -343,7 +347,11 @@ def dugum_calistir_fabrikasi(
             return True, meta
         except Exception as e:
             rs.log("dugum_hata", {"id": did, "tur": tur, "hata": str(e)})
-            return False, {"hata": str(e), "tur": tur}
+            return False, {
+                "hata": str(e),
+                "tur": tur,
+                "retryable": isinstance(e, (TimeoutError, ConnectionError)),
+            }
 
     return calistir
 
@@ -406,7 +414,17 @@ def kitabi_calistir(
         return {"basarili": False, "hata": "graph geçersiz: " + "; ".join(hatalar), "run_id": rs.run_id}
 
     isleyici = dugum_calistir_fabrikasi(rs, brief, llm_fn=llm_fn, istek=istek)
-    graph_yurut(graph, isleyici, max_paralel=1, max_deneme=2)
+    def checkpoint(event: str, node: dict, meta: dict) -> None:
+        rs.graph_yaz(graph)
+        rs.log("graph_transition", {
+            "event": event,
+            "node_id": node.get("id"),
+            "status": node.get("durum"),
+            "attempt": node.get("deneme"),
+            "error": str(meta.get("hata") or "")[:500],
+        })
+
+    graph_yurut(graph, isleyici, max_paralel=1, max_deneme=2, on_event=checkpoint)
     rs.graph_yaz(graph)
 
     ozet = rs.ozet()

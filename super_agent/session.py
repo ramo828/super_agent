@@ -5,7 +5,7 @@ import tempfile
 import uuid
 from datetime import datetime
 from pathlib import Path
-from .config import SESSIONS_DIR, HISTORY_LIMIT, CONTEXT_TURNS
+from .config import SESSIONS_DIR, HISTORY_LIMIT, CONTEXT_TURNS, CONTEXT_CHARS_MAX
 from . import learner
 
 
@@ -101,14 +101,43 @@ class SessionManager:
         return son[0].get("time") if son and isinstance(son[0], dict) else None
 
     def get_recent_context(self, limit: int = CONTEXT_TURNS) -> list[dict]:
-        """Son `limit` turu [{'role':..., 'content':...}] mesaj formatında döner."""
+        """Return recent messages within a bounded budget, compacting older turns first."""
         if limit <= 0:
             return []
-        return [
+        recent = [
             {"role": t.get("role", "user"), "content": str(t.get("content", ""))}
             for t in self.history[-limit:]
             if isinstance(t, dict)
         ]
+        budget = max(512, CONTEXT_CHARS_MAX)
+        if sum(len(item["content"]) for item in recent) <= budget:
+            return recent
+
+        older, latest = recent[:-2], recent[-2:]
+        summary_lines = ["[Önceki konuşma özeti; eski içerik güncelliğini yitirmiş olabilir]"]
+        for item in older:
+            content = " ".join(item["content"].split())
+            if not content:
+                continue
+            if len(content) > 220:
+                content = f"{content[:150]} … {content[-55:]}"
+            role = "Kullanıcı isteği" if item["role"] == "user" else "Önceki sonuç"
+            summary_lines.append(f"- {role}: {content}")
+        summary = "\n".join(summary_lines)
+        if len(summary) > budget // 2:
+            summary = summary[:max(128, budget // 2 - 1)] + "…"
+
+        remaining = max(256, budget - len(summary))
+        compact_latest = []
+        for item in reversed(latest):
+            if remaining <= 0:
+                break
+            content = item["content"]
+            if len(content) > remaining:
+                content = content[:max(0, remaining - 1)] + "…"
+            compact_latest.append({"role": item["role"], "content": content})
+            remaining -= len(content)
+        return [{"role": "assistant", "content": summary}, *reversed(compact_latest)]
 
     def save(self):
         if not self.current_session_id:

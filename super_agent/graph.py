@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
+import hashlib
+import re
 
 
 def dugum(
@@ -64,9 +66,27 @@ def graph_dogrula(g: dict) -> list[str]:
     dugumler = g.get("dugumler") or []
     if not dugumler:
         hatalar.append("boş grafik")
-    if dongu_var_mi(dugumler):
-        hatalar.append("döngülü bağımlılık")
-    hatalar.extend(yetim_bagimlilik(dugumler))
+    ids = [node.get("id") for node in dugumler if isinstance(node, dict)]
+    structurally_valid = (
+        len(ids) == len(dugumler)
+        and all(isinstance(node_id, str) and node_id for node_id in ids)
+    )
+    if not structurally_valid:
+        hatalar.append("her düğümün boş olmayan string id alanı olmalı")
+    if structurally_valid and len(set(ids)) != len(ids):
+        hatalar.append("yinelenen düğüm id")
+    allowed_status = {"bekliyor", "hazir", "running", "done", "bloke", "atlandi"}
+    for node in dugumler:
+        if not isinstance(node, dict):
+            continue
+        if node.get("durum", "bekliyor") not in allowed_status:
+            hatalar.append(f"{node.get('id')}: geçersiz durum")
+        if not isinstance(node.get("bagimliliklar", []), list):
+            hatalar.append(f"{node.get('id')}: bagimliliklar liste olmalı")
+    if structurally_valid:
+        if dongu_var_mi(dugumler):
+            hatalar.append("döngülü bağımlılık")
+        hatalar.extend(yetim_bagimlilik(dugumler))
     return hatalar
 
 
@@ -152,12 +172,25 @@ def graph_yurut(
     isleyici: Callable[[dict], tuple[bool, dict]],
     max_paralel: int = 1,
     max_deneme: int = 2,
+    on_event: Callable[[str, dict, dict], None] | None = None,
 ) -> dict:
-    """Bağımsız hazır düğümleri çalıştır; başarısız olan bağımlıları bloke işaretle."""
+    """Run ready nodes, checkpoint transitions, and retry only transient failures."""
     dugumler = graph["dugumler"]
     by_id = {d["id"]: d for d in dugumler}
+    if len(by_id) != len(dugumler):
+        raise ValueError("Graph node IDs must be unique.")
+
+    def bildir(event: str, node: dict, meta: dict | None = None) -> None:
+        if on_event:
+            on_event(event, node, meta or {})
+
+    def failure_signature(meta: dict) -> str:
+        message = str(meta.get("hata") or meta.get("error") or "unknown failure")
+        normalized = re.sub(r"\b\d+\b", "#", " ".join(message.lower().split()))
+        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
     while True:
+        previous_statuses = {node["id"]: node.get("durum") for node in dugumler}
         hazir = hazir_dugumler(dugumler)
         # bloke güncellemesi
         for d in dugumler:
@@ -166,19 +199,28 @@ def graph_yurut(
             bag = d.get("bagimliliklar") or []
             if any(by_id.get(b, {}).get("durum") == "bloke" for b in bag):
                 d["durum"] = "bloke"
+        for node in dugumler:
+            if node.get("durum") == "bloke" and previous_statuses.get(node["id"]) != "bloke":
+                bildir("node_blocked", node, {"reason": "dependency_blocked"})
 
         hazir = [d for d in hazir if d.get("durum") not in ("done", "bloke", "atlandi")]
         if not hazir:
             break
 
         def _calis(d):
-            d["deneme"] = int(d.get("deneme") or 0) + 1
             try:
                 ok, meta = isleyici(d)
             except Exception as e:
-                ok, meta = False, {"hata": str(e)}
+                ok, meta = False, {
+                    "hata": str(e),
+                    "retryable": isinstance(e, (TimeoutError, ConnectionError)),
+                }
             return d["id"], ok, meta
 
+        for node in hazir:
+            node["deneme"] = int(node.get("deneme") or 0) + 1
+            node["durum"] = "running"
+            bildir("node_started", node, {"attempt": node["deneme"]})
         with ThreadPoolExecutor(max_workers=max(1, min(max_paralel, len(hazir)))) as pool:
             futures = {pool.submit(_calis, d): d for d in hazir}
             for fut in as_completed(futures):
@@ -187,10 +229,19 @@ def graph_yurut(
                 d.setdefault("meta", {}).update(meta or {})
                 if ok:
                     d["durum"] = "done"
-                elif d["deneme"] < max_deneme:
-                    d["durum"] = "bekliyor"  # yeniden denenecek
+                    d.pop("hata_imzasi", None)
+                    bildir("node_completed", d, meta or {})
                 else:
-                    d["durum"] = "bloke"
+                    signature = failure_signature(meta or {})
+                    same_failure = d.get("hata_imzasi") == signature
+                    d["hata_imzasi"] = signature
+                    retryable = bool((meta or {}).get("retryable")) and not same_failure
+                    if retryable and d["deneme"] < max_deneme:
+                        d["durum"] = "bekliyor"
+                        bildir("node_retry_scheduled", d, meta or {})
+                    else:
+                        d["durum"] = "bloke"
+                        bildir("node_blocked", d, meta or {})
 
         # ilerleme yoksa çık
         if all(d.get("durum") in ("done", "bloke", "atlandi") for d in dugumler):

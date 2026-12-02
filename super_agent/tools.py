@@ -122,7 +122,12 @@ def dosya_yaz(dosya_yolu: str, icerik: str, ekle: bool = False) -> str:
     if len(icerik) > 80 and _YER_TUTUCU_RE.search(icerik):
         return _json({"hata": "icerik yer tutucu içeriyor ('...geri kalan kod' vb.). Dosyanın TAMAMINI yaz."})
     try:
-        yol = yol_guvenli(dosya_yolu, yazma=True)
+        from .task_context import current_task_root
+        task_root = current_task_root()
+        write_path = Path(dosya_yolu).expanduser()
+        if task_root and not write_path.is_absolute():
+            write_path = task_root / write_path
+        yol = yol_guvenli(write_path if task_root else dosya_yolu, yazma=True)
         yol.parent.mkdir(parents=True, exist_ok=True)
         yeni_icerik = icerik.encode("utf-8")
         if ekle and yol.exists():
@@ -181,7 +186,12 @@ def klasor_olustur(klasor_yolu: str) -> str:
             hatalar.append(f"Geçersiz klasör adı: '{parca}'. Gerçek proje/klasör adını kullan.")
             continue
         try:
-            yol = yol_guvenli(parca, yazma=True)
+            from .task_context import current_task_root
+            task_root = current_task_root()
+            write_path = Path(parca).expanduser()
+            if task_root and not write_path.is_absolute():
+                write_path = task_root / write_path
+            yol = yol_guvenli(write_path if task_root else parca, yazma=True)
             yol.mkdir(parents=True, exist_ok=True)
         except PermissionError as e:
             hatalar.append(str(e))
@@ -308,15 +318,26 @@ def komut_calistir(komut: str, zaman_asimi: int = 0, cwd: str = "") -> str:
         zaman_asimi = config.KOMUT_ZAMAN_ASIMI
     zaman_asimi = max(1, min(zaman_asimi, 900))
 
+    from .task_context import current_task_root
+    task_root = current_task_root()
+    if task_root:
+        task_root = task_root.resolve()
     if cwd and str(cwd).strip():
         cwd_path = Path(cwd).expanduser()
         if not cwd_path.is_absolute():
-            cwd_path = config.PROJECT_ROOT / cwd_path
+            cwd_path = (task_root or config.PROJECT_ROOT) / cwd_path
         cwd_path = cwd_path.resolve()
+    elif task_root:
+        cwd_path = task_root
     else:
         cwd_path = _aktif_proje_cwd()
     if not cwd_path.is_dir():
         return _json({"hata": f"cwd bulunamadı: {cwd_path}"})
+    if task_root:
+        try:
+            cwd_path.relative_to(task_root)
+        except ValueError:
+            return _json({"hata": "Task-scoped komut çalışma dizini yalnızca geçici görev klasöründe olabilir."})
 
     komut = _venv_yollari_rewrite(komut or "", cwd_path)
 
@@ -324,7 +345,11 @@ def komut_calistir(komut: str, zaman_asimi: int = 0, cwd: str = "") -> str:
     try:
         from .sandbox import apply_resource_limits, sandbox_command
 
-        sandboxed, env = sandbox_command(["/bin/bash", "-o", "pipefail", "-c", komut], cwd_path)
+        sandboxed, env = sandbox_command(
+            ["/bin/bash", "-o", "pipefail", "-c", komut],
+            cwd_path,
+            writable_root=task_root,
+        )
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             proc = subprocess.Popen(
                 sandboxed,

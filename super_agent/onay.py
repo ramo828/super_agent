@@ -170,6 +170,76 @@ def _onay_detaylari(tool: str, kind: str, args: dict) -> dict:
     }
 
 
+def _task_scoped_action(tool: str, kind: str, args: dict) -> bool:
+    """Allow only run-owned writes and bounded local commands in the isolated task directory."""
+    from .task_context import current_task_root
+    from .sandbox import workspace_root
+
+    task_root = current_task_root()
+    if not task_root:
+        return False
+    task_root = Path(task_root)
+    if task_root.is_symlink():
+        return False
+    task_root = Path(task_root).resolve()
+    marker = task_root / ".super-agent-owned.json"
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        owner = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if (
+        not isinstance(owner, dict)
+        or owner.get("run_id") != task_root.name
+        or not re.fullmatch(r"[0-9a-f]{32}", task_root.name)
+    ):
+        return False
+
+    if kind == "write":
+        target = next(
+            (args.get(key) for key in ("dosya_yolu", "yol", "cikti_yolu", "hedef", "klasor_yolu") if args.get(key)),
+            None,
+        )
+        if not target:
+            return False
+        path = Path(str(target)).expanduser()
+        if not path.is_absolute():
+            path = task_root / path
+        try:
+            path.resolve().relative_to(task_root)
+            return True
+        except ValueError:
+            return False
+
+    if kind != "command" or tool != "komut_calistir":
+        return False
+    cwd = Path(str(args.get("cwd") or task_root)).expanduser()
+    if not cwd.is_absolute():
+        cwd = task_root / cwd
+    try:
+        cwd.resolve().relative_to(task_root)
+    except ValueError:
+        return False
+
+    command = str(args.get("komut") or "").strip()
+    if not command or re.search(r"[;&|<>`\n]|\$\(", command):
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    if not tokens or Path(tokens[0]).name not in {
+        "python", "python3", "pytest", "ruff", "node", "npm", "go", "cargo",
+        "rustc", "javac", "java", "make", "cmake",
+    }:
+        return False
+    if "-c" in tokens or any(token in {"install", "upgrade", "publish"} for token in tokens):
+        return False
+    from .guvenlik import komut_tehlikeli_mi
+    return komut_tehlikeli_mi(command) is None
+
+
 _SCOPE_COMMANDS = {"nmap", "airodump-ng", "aireplay-ng", "airmon-ng", "tcpdump"}
 _NMAP_VALUE_OPTIONS = {
     "-D", "-e", "-g", "-iL", "-iR", "-oA", "-oG", "-oN", "-oX", "-p",
@@ -301,7 +371,7 @@ def _scope_audit(tool: str, targets: list[str], decision: str, reason: str) -> N
 def araci_onayla(tool: str, args: dict, *, require_human: bool = False) -> str | None:
     """Enforce the human permission mode at execution time, independent of model arguments."""
     mode = os.getenv("SUPER_AGENT_PERMISSION_MODE", "ask").strip().lower()
-    if mode not in {"read-only", "ask", "auto-edit", "full-auto"}:
+    if mode not in {"read-only", "ask", "auto-edit", "workspace-auto", "full-auto"}:
         return f"Unknown SUPER_AGENT_PERMISSION_MODE: {mode}"
     kind = _tool_type(tool, args or {})
     targets, parse_error = _scope_targets(tool, args or {})
@@ -355,6 +425,8 @@ def araci_onayla(tool: str, args: dict, *, require_human: bool = False) -> str |
         except (EOFError, OSError):
             return f"Fresh human approval required for {tool}; approval input was unavailable."
         return None if answer == "y" else f"Human approval denied for tainted-context action {tool}."
+    if mode in {"ask", "workspace-auto"} and _task_scoped_action(tool, kind, args or {}):
+        return None
     if mode == "auto-edit":
         if kind == "write":
             from .sandbox import workspace_root
@@ -366,6 +438,8 @@ def araci_onayla(tool: str, args: dict, *, require_human: bool = False) -> str |
                 except ValueError:
                     return f"auto-edit permits workspace writes only; blocked path: {target}"
         return f"Permission mode auto-edit blocks {kind} action {tool}."
+    if mode == "workspace-auto":
+        return f"workspace-auto permits only run-owned writes and bounded local commands; blocked {kind} action {tool}."
     if mode == "full-auto":
         if kind in {"write", "command"} or tool in _GUVENLI_AG_ARACLARI:
             return None

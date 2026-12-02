@@ -65,6 +65,46 @@ class RunStore:
             return None
         return json.loads(yol.read_text(encoding="utf-8"))
 
+    def task_state_yaz(self, state: dict) -> Path:
+        if not isinstance(state, dict):
+            raise TypeError("Task state must be a JSON object.")
+        yol = self.root / "task_state.json"
+        _atomik_json(yol, state)
+        self.log("task_state", {
+            "status": state.get("status"),
+            "phase": state.get("phase"),
+            "updated_at": state.get("updated_at"),
+        })
+        return yol
+
+    def task_state_oku(self) -> dict | None:
+        yol = self.root / "task_state.json"
+        if not yol.exists():
+            return None
+        data = json.loads(yol.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid task state in {yol}")
+        return data
+
+    def progress_yaz(self, progress: dict) -> Path:
+        yol = self.root / "progress.json"
+        _atomik_json(yol, progress)
+        self.log("progress", {
+            "phase": progress.get("phase"),
+            "completed": progress.get("completed"),
+            "open_tasks": len(progress.get("open_tasks") or []),
+        })
+        return yol
+
+    def artifact_manifest_yaz(self, manifest: dict) -> Path:
+        yol = self.root / "artifact_manifest.json"
+        _atomik_json(yol, manifest)
+        self.log("artifact_manifest", {
+            "basarili": manifest.get("basarili"),
+            "adet": len(manifest.get("artifacts") or []),
+        })
+        return yol
+
     # --- notes / drafts / assets / out ---
     def not_yaz(self, ad: str, veri: dict) -> Path:
         yol = self.root / "notes" / f"{ad}.json"

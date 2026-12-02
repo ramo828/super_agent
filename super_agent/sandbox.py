@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import json
+import re
 import shutil
 from pathlib import Path
 
@@ -78,7 +80,12 @@ def _workspace_secret_paths(workspace: Path) -> tuple[list[Path], list[Path]]:
     return files, directories
 
 
-def sandbox_command(command: list[str], cwd: Path) -> tuple[list[str], dict[str, str]]:
+def sandbox_command(
+    command: list[str],
+    cwd: Path,
+    *,
+    writable_root: Path | None = None,
+) -> tuple[list[str], dict[str, str]]:
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise RuntimeError("bubblewrap is required; command execution is disabled without the sandbox")
@@ -95,6 +102,34 @@ def sandbox_command(command: list[str], cwd: Path) -> tuple[list[str], dict[str,
         or any(root == workspace or root in workspace.parents for root in _RUNTIME_BINDS)
     ):
         raise PermissionError(f"Unsafe workspace root: {workspace}")
+
+    task_root = None
+    if writable_root is not None:
+        raw_task_root = Path(writable_root)
+        if raw_task_root.is_symlink():
+            raise PermissionError("Scoped task directory must not be a symlink.")
+        task_root = raw_task_root.resolve()
+        try:
+            task_root.relative_to(workspace)
+            cwd.relative_to(task_root)
+        except ValueError as exc:
+            raise PermissionError("Scoped command cwd and writable root must remain inside the task workspace.") from exc
+        marker = task_root / ".super-agent-owned.json"
+        try:
+            owner = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            owner = None
+        if (
+            task_root == workspace
+            or task_root.parent.name != ".super_agent_tasks"
+            or task_root.parent.parent != workspace
+            or marker.is_symlink()
+            or not marker.is_file()
+            or not re.fullmatch(r"[0-9a-f]{32}", task_root.name)
+            or not isinstance(owner, dict)
+            or owner.get("run_id") != task_root.name
+        ):
+            raise PermissionError("Scoped command requires a marked, run-owned task directory.")
 
     args = [
         bwrap,
@@ -134,7 +169,11 @@ def sandbox_command(command: list[str], cwd: Path) -> tuple[list[str], dict[str,
             args.extend(["--dir", str(path)])
 
     args.extend(["--dir", "/tmp/super-agent-home"])
-    args.extend(["--bind", str(workspace), str(workspace)])
+    if task_root:
+        args.extend(["--ro-bind", str(workspace), str(workspace)])
+        args.extend(["--bind", str(task_root), str(task_root)])
+    else:
+        args.extend(["--bind", str(workspace), str(workspace)])
     for name in (".git", "sessions", "runs", "eklentiler", "plugins", "super_agent"):
         protected = workspace / name
         if protected.exists():
