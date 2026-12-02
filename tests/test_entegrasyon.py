@@ -1,5 +1,4 @@
 """2.14 entegrasyon — K6/K7, giriş noktası, tmp izolasyonu."""
-import json
 import os
 import sys
 import tempfile
@@ -14,7 +13,6 @@ def _tmp_runs(td):
     os.environ["SUPER_AGENT_RUNS_DIR"] = str(Path(td) / "runs")
     Path(os.environ["SUPER_AGENT_RUNS_DIR"]).mkdir(parents=True, exist_ok=True)
     # reload run_store root
-    import importlib
     import super_agent.config as cfg
     cfg.RUNS_DIR = Path(os.environ["SUPER_AGENT_RUNS_DIR"])
     import super_agent.run_store as rs

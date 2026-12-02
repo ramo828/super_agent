@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from ..guvenlik import yol_guvenli
@@ -46,7 +47,17 @@ def metin_degistir(dosya_yolu: str, eski: str, yeni: str, tumunu: bool = False) 
             return _j({"hata": "eski metin boş olamaz"})
         if eski == yeni:
             return _j({"hata": "eski ve yeni metin aynı; değişiklik yok"})
-        metin = yol.read_text(encoding="utf-8", errors="replace")
+        icerik = yol.read_bytes()
+        encoding = "utf-8-sig" if icerik.startswith(b"\xef\xbb\xbf") else "utf-8"
+        try:
+            metin = icerik.decode(encoding)
+        except UnicodeDecodeError:
+            encoding = "cp1254"
+            try:
+                metin = icerik.decode(encoding)
+            except UnicodeDecodeError:
+                encoding = "latin-1"
+                metin = icerik.decode(encoding)
         adet = metin.count(eski)
         if adet == 0:
             return _j({"hata": "eski metin bulunamadı (boşluk/girinti birebir aynı olmalı); dosya_oku ile gerçek metni gör",
@@ -55,7 +66,19 @@ def metin_degistir(dosya_yolu: str, eski: str, yeni: str, tumunu: bool = False) 
             return _j({"hata": f"eski metin dosyada {adet} kez geçiyor; daha uzun bağlam ver ya da tumunu=true kullan",
                        "dosya": str(yol)})
         yeni_metin = metin.replace(eski, yeni) if tumunu else metin.replace(eski, yeni, 1)
-        yol.write_text(yeni_metin, encoding="utf-8")
+        if yol.suffix.lower() == ".py":
+            import ast
+            ast.parse(yeni_metin, filename=str(yol))
+        elif yol.suffix.lower() == ".json":
+            json.loads(yeni_metin)
+        yeni_icerik = yeni_metin.encode(encoding)
+        with tempfile.NamedTemporaryFile(dir=yol.parent, prefix=f".{yol.name}.", delete=False) as tmp:
+            tmp.write(yeni_icerik)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp_path = Path(tmp.name)
+        os.chmod(tmp_path, yol.stat().st_mode)
+        os.replace(tmp_path, yol)
         return _j({"basarili": True, "dosya": str(yol), "degisim": adet if tumunu else 1})
     except Exception as e:
         return _j({"hata": str(e)})
@@ -71,9 +94,17 @@ def kod_ara(sorgu: str, klasor: str = ".", regex: bool = False, uzanti: str = ""
         kok = _guvenli_yol(klasor)
         if not kok.exists():
             return _j({"hata": "klasör yok"})
-        pat = re.compile(sorgu) if regex else None
+        if regex:
+            try:
+                import regex as regex_engine
+            except ImportError:
+                return _j({"hata": "Zaman aşımlı regex motoru kurulu değil; güvenli arama için regex=false kullan"})
+            pat = regex_engine.compile(sorgu)
+        else:
+            pat = None
         uzantilar = {u.strip().lstrip(".") for u in uzanti.split(",") if u.strip()}
         sonuclar = []
+        atlanan_gizli = 0
         atla = {".git", "node_modules", "target", "__pycache__", ".venv", "venv", "dist", "build"}
         for root, dirs, files in os.walk(kok):
             dirs[:] = [d for d in dirs if d not in atla and not d.startswith(".")]
@@ -82,18 +113,36 @@ def kod_ara(sorgu: str, klasor: str = ".", regex: bool = False, uzanti: str = ""
                     continue
                 fp = Path(root) / fn
                 try:
+                    _guvenli_yol(str(fp))
+                except PermissionError:
+                    atlanan_gizli += 1
+                    continue
+                try:
                     if fp.stat().st_size > 2_000_000:
                         continue
                     with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                         for i, line in enumerate(f, 1):
-                            ok = bool(pat.search(line)) if pat else (sorgu in line)
+                            if regex and len(line) > 4096:
+                                return _j({"hata": f"regex satırı 4096 karakter sınırını aştı: {fp}:{i}",
+                                           "sinir": "satir_uzunlugu"})
+                            ok = bool(pat.search(line[:4096], timeout=0.05)) if pat else (sorgu in line)
                             if ok:
                                 sonuclar.append({"dosya": str(fp.relative_to(kok)), "satir": i, "icerik": line.rstrip()[:200]})
                                 if len(sonuclar) >= 80:
-                                    return _j({"adet": len(sonuclar), "sonuclar": sonuclar})
-                except Exception:
+                                    return _j({
+                                        "adet": len(sonuclar),
+                                        "sonuclar": sonuclar,
+                                        "atlanan_gizli": atlanan_gizli,
+                                    })
+                except TimeoutError:
+                    raise
+                except OSError:
                     continue
-        return _j({"adet": len(sonuclar), "sonuclar": sonuclar})
+        return _j({
+            "adet": len(sonuclar),
+            "sonuclar": sonuclar,
+            "atlanan_gizli": atlanan_gizli,
+        })
     except Exception as e:
         return _j({"hata": str(e)})
 
@@ -148,6 +197,11 @@ def dosya_kopyala(kaynak: str, hedef: str, ustune_yaz: bool = False) -> str:
             return _j({"hata": "kaynak ve hedef aynı; kopyalama gereksiz (dosya zaten orada)"})
         if dst.exists() and not ustune_yaz:
             return _j({"hata": f"hedef zaten var: {dst} (ustune_yaz=true ile üzerine yaz)"})
+        if src.is_dir():
+            for entry in src.rglob("*"):
+                if entry.is_symlink():
+                    return _j({"hata": f"sembolik bağlantı içeren klasör kopyalanamaz: {entry}"})
+                _guvenli_yol(str(entry))
         dst.parent.mkdir(parents=True, exist_ok=True)
         if src.is_dir():
             shutil.copytree(src, dst, dirs_exist_ok=bool(ustune_yaz))

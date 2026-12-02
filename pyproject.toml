@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools==83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "super-agent"
+version = "2.21.0"
+description = "Local-first AI agent with Ollama integration"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "requests==2.34.2",
+]
+
+[project.optional-dependencies]
+documents = [
+    "reportlab==5.1.2",
+    "fpdf2==2.9.0",
+    "pypdf==7.1.0",
+    "python-docx==1.2.0",
+    "openpyxl==3.1.5",
+]
+vision = [
+    "Pillow==13.0.0",
+    "matplotlib==3.11.0",
+]
+browser = [
+    "selenium==4.54.0",
+]
+research = [
+    "trafilatura==2.4.0",
+]
+test = [
+    "build==1.5.1",
+    "pip-tools==7.7.0",
+    "pytest==9.0.3",
+    "ruff==0.15.1",
+]
+all = [
+    "reportlab==5.1.2",
+    "fpdf2==2.9.0",
+    "pypdf==7.1.0",
+    "python-docx==1.2.0",
+    "openpyxl==3.1.5",
+    "Pillow==13.0.0",
+    "matplotlib==3.11.0",
+    "selenium==4.54.0",
+    "trafilatura==2.4.0",
+]
+
+[project.scripts]
+super-agent = "super_agent.main:main"
+
+[tool.setuptools.packages.find]
+include = ["super_agent", "super_agent.*"]
+
+[tool.setuptools.package-data]
+super_agent = ["modeller.json"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["F821"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

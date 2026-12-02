@@ -8,8 +8,11 @@
 - model_var_mi: yükseltme (escalation) modeli kurulu değilse kullanılmaz
 """
 import json
+import random
 import re
+import threading
 import time
+from collections.abc import Callable
 
 import requests
 
@@ -75,33 +78,27 @@ def _cagri_mi(d) -> tuple[str, object] | None:
 
 
 def metinden_tool_yakala(metin: str) -> list[dict]:
-    """Modelin içerik metnine yazdığı araç çağrılarını yakalar (araç API'si kullanmayan modeller için)."""
+    """Yalnızca tek ve açık JSON yanıtındaki araç çağrılarını yakalar."""
     if not metin:
         return []
+    temiz = metin.strip()
+    fence = re.fullmatch(r"```(?:json|JSON)?\s*(.*?)\s*```", temiz, re.DOTALL)
+    if fence:
+        temiz = fence.group(1).strip()
+    try:
+        data = json.loads(temiz)
+    except (TypeError, ValueError):
+        return []
+    items = data if isinstance(data, list) else [data]
     cagrilar = []
-    temiz = re.sub(r"```(?:json|JSON)?", "", metin)
-    i, n = 0, len(temiz)
-    while i < n:
-        if temiz[i] == "{":
-            try:
-                obj, son = _DEC.raw_decode(temiz, i)
-            except ValueError:
-                i += 1
-                continue
-            bulunan = _cagri_mi(obj)
-            if bulunan:
-                ad, args = bulunan
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except ValueError:
-                        args = {}
-                cagrilar.append({"function": {"name": ad, "arguments": args if isinstance(args, dict) else {}}})
-                i = son
-                continue
-            i += 1  # iç içe nesnelerde çağrı olabilir
-        else:
-            i += 1
+    for item in items:
+        bulunan = _cagri_mi(item)
+        if not bulunan:
+            return []
+        ad, args = bulunan
+        if not isinstance(args, dict) or not ad:
+            return []
+        cagrilar.append({"function": {"name": ad, "arguments": args}})
     return cagrilar
 
 
@@ -190,11 +187,88 @@ def _tahmini_token(mesajlar: list, tools: list | None) -> int:
     return kar // 3 + 64
 
 
+def _akisi_oku(
+    response,
+    deadline: float,
+    progress_callback: Callable[[float], None] | None = None,
+    started_at: float | None = None,
+) -> dict:
+    """Read Ollama's newline-delimited response while preserving its final message shape."""
+    iter_lines = getattr(response, "iter_lines", None)
+    if not callable(iter_lines):
+        return response.json()
+
+    started_at = time.monotonic() if started_at is None else started_at
+    message: dict = {}
+    content: list[str] = []
+    thinking: list[str] = []
+    last_chunk: dict = {}
+    got_done = False
+
+    try:
+        for line in iter_lines():
+            if time.monotonic() > deadline:
+                raise OllamaHata("Ollama total request budget exceeded while streaming")
+            if not line:
+                continue
+            try:
+                chunk = json.loads(line)
+            except (TypeError, ValueError) as error:
+                raise OllamaHata("Ollama returned an invalid streaming response") from error
+            if not isinstance(chunk, dict):
+                raise OllamaHata("Ollama returned an invalid streaming response")
+            partial = chunk.get("message") or {}
+            if not isinstance(partial, dict):
+                raise OllamaHata("Ollama returned an invalid message chunk")
+            for key in ("content",):
+                value = partial.get(key)
+                if isinstance(value, str) and value:
+                    content.append(value)
+            for key in ("thinking", "reasoning", "reasoning_content"):
+                value = partial.get(key)
+                if isinstance(value, str) and value:
+                    thinking.append(value)
+            for key, value in partial.items():
+                if key not in {"content", "thinking", "reasoning", "reasoning_content"}:
+                    message[key] = value
+            last_chunk = chunk
+            if progress_callback:
+                progress_callback(max(0.0, time.monotonic() - started_at))
+            got_done = bool(chunk.get("done"))
+    except OllamaHata:
+        raise
+    except (requests.ConnectionError, requests.Timeout) as error:
+        if time.monotonic() > deadline:
+            raise OllamaHata("Ollama total request budget exceeded while streaming") from error
+        raise OllamaHata("Ollama streaming response connection failed") from error
+    except (AttributeError, OSError) as error:
+        raise OllamaHata("Ollama streaming response ended unexpectedly") from error
+
+    if not got_done:
+        raise OllamaHata("Ollama streaming response ended before completion")
+    message["content"] = "".join(content)
+    if thinking:
+        message["thinking"] = "".join(thinking)
+    return {**last_chunk, "message": message}
+
+
+def _yeniden_deneme_bekle(deneme: int, deadline: float) -> None:
+    kalan = deadline - time.monotonic()
+    if kalan <= 0:
+        return
+    tavan = min(4.0, 0.5 * (2 ** deneme))
+    time.sleep(min(random.uniform(tavan / 2, tavan), kalan))
+
+
 def ollama_chat(model: str, messages: list, tools: list | None = None, temperature: float = 0.2,
-                num_predict: int | None = None, json_modu: bool = False) -> dict:
-    """Ollama chat; thinking/reasoning alanlarını da yüzeye çıkarır. Hata durumunda OllamaHata fırlatır."""
+                num_predict: int | None = None, json_modu: bool = False,
+                timeout_budget: float | None = None,
+                progress_callback: Callable[[float], None] | None = None) -> dict:
+    """Stream Ollama output, expose safe progress callbacks, and raise OllamaHata on failure."""
     mesajlar = _mesajlari_temizle(messages)
     tahmin = num_predict or config.NUM_PREDICT
+    total_budget = config.LLM_TIMEOUT if timeout_budget is None else max(0.0, timeout_budget)
+    deadline = time.monotonic() + total_budget
     gerekli = _tahmini_token(mesajlar, tools) + tahmin + 256
     agir_modeller = {getattr(config, "PLANNER_ESCALATION", ""), getattr(config, "EXECUTOR_ESCALATION", "")}
     agir = model in agir_modeller
@@ -206,7 +280,7 @@ def ollama_chat(model: str, messages: list, tools: list | None = None, temperatu
         p = {
             "model": model,
             "messages": msgs,
-            "stream": False,
+            "stream": True,
             "keep_alive": config.ESCALATION_KEEP_ALIVE if agir else config.KEEP_ALIVE,
             "options": {"temperature": temperature, "num_ctx": ctx, "num_predict": tahmin},
         }
@@ -223,6 +297,10 @@ def ollama_chat(model: str, messages: list, tools: list | None = None, temperatu
     son_hata: Exception | None = None
     data = None
     for deneme in range(max(1, config.LLM_DENEME)):
+        kalan = deadline - time.monotonic()
+        if kalan <= 0 or (son_hata is not None and kalan <= 1):
+            break
+        request_timeout = min(config.LLM_TIMEOUT, kalan)
         msgs = mesajlar
         if metin_protokolu:
             msgs = _arac_mesajlarini_metne_cevir(mesajlar)
@@ -231,17 +309,40 @@ def ollama_chat(model: str, messages: list, tools: list | None = None, temperatu
                 msgs = [{**msgs[0], "content": msgs[0]["content"] + "\n\n" + ek}] + msgs[1:]
             else:
                 msgs = [{"role": "system", "content": ek}] + msgs
+        request_started_at = time.monotonic()
+        if progress_callback:
+            progress_callback(0.0)
+        deadline_timer = None
         try:
             resp = requests.post(config.OLLAMA_URL, json=_payload(msgs, None if metin_protokolu else arac_kullan),
-                                 proxies=NO_PROXY, timeout=config.LLM_TIMEOUT)
-        except (requests.ConnectionError, requests.Timeout) as e:
+                                 proxies=NO_PROXY, timeout=request_timeout, stream=True)
+            deadline_timer = threading.Timer(
+                max(0.0, deadline - time.monotonic()),
+                getattr(resp, "close", lambda: None),
+            )
+            deadline_timer.daemon = True
+            deadline_timer.start()
+            try:
+                if resp.status_code == 200:
+                    data = _akisi_oku(resp, deadline, progress_callback, request_started_at)
+                    break
+                govde = (resp.text or "")[:500]
+            finally:
+                if deadline_timer:
+                    deadline_timer.cancel()
+                close = getattr(resp, "close", None)
+                if callable(close):
+                    close()
+        except requests.RequestException as e:
+            if deadline_timer:
+                deadline_timer.cancel()
             son_hata = OllamaHata(f"Ollama'ya ulaşılamadı ({config.OLLAMA_URL}): {e}. `ollama serve` çalışıyor mu?")
-            time.sleep(1.0)
+            if deadline - time.monotonic() <= 1:
+                break
+            _yeniden_deneme_bekle(deneme, deadline)
             continue
-        if resp.status_code == 200:
-            data = resp.json()
+        if data is not None:
             break
-        govde = (resp.text or "")[:500]
         if resp.status_code == 400 and "support tools" in govde.lower() and tools and not metin_protokolu:
             metin_protokolu = True  # model araç API'sini desteklemiyor → metin protokolü
             son_hata = OllamaHata(govde, resp.status_code, govde)
@@ -250,10 +351,14 @@ def ollama_chat(model: str, messages: list, tools: list | None = None, temperatu
             raise OllamaHata(f"Model bulunamadı: {model}. `ollama pull {model}` ile kur. ({govde})", 404, govde)
         if resp.status_code >= 500:
             son_hata = OllamaHata(f"Ollama sunucu hatası {resp.status_code}: {govde}", resp.status_code, govde)
-            time.sleep(1.0)
+            if deadline - time.monotonic() <= 1:
+                break
+            _yeniden_deneme_bekle(deneme, deadline)
             continue
         raise OllamaHata(f"Ollama hata {resp.status_code}: {govde}", resp.status_code, govde)
     if data is None:
+        if deadline <= time.monotonic():
+            raise OllamaHata(f"Ollama total request budget exceeded ({total_budget:.2f}s)") from son_hata
         raise son_hata or OllamaHata("Ollama yanıt vermedi")
 
     msg = data.get("message") or {}

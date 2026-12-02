@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-from pathlib import Path
-from typing import Any
 
 
 def _sid(*parts: str) -> str:
@@ -121,7 +119,6 @@ def yer_tutucu_bulgulari(metin: str, dosya: str = "") -> list[dict]:
 
 def kod_bulgulari(metin: str, dosya: str = "") -> list[dict]:
     """B: derlenmeyen/syntax bozuk python blokları (ağsız, py_compile)."""
-    import tempfile, os
     bulgular = []
     for m in re.finditer(r"```(?:python|py)?\n(.*?)```", metin, re.S | re.I):
         kod = m.group(1)

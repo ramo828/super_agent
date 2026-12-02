@@ -1,8 +1,9 @@
-import importlib, sys, traceback
+import importlib, os, sys, traceback
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ["SUPER_AGENT_PERMISSION_MODE"] = "full-auto"
 fails = total = 0
-for modname in ("tests.test_2_12", "tests.test_baglanti", "tests.test_entegrasyon", "tests.test_kod_projesi", "tests.test_bos_proje", "tests.test_capacity"):
+for modname in ("tests.bugs.test_bug_regressions", "tests.test_2_12", "tests.test_baglanti", "tests.test_entegrasyon", "tests.test_kod_projesi", "tests.test_bos_proje", "tests.test_capacity", "tests.test_maintenance"):
     try:
         mod = importlib.import_module(modname)
     except Exception as e:

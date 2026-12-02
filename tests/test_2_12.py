@@ -1,8 +1,9 @@
 """2.12.0 birim testleri — Ollama/internet gerekmez."""
-import json
+import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -168,16 +169,17 @@ def test_markdown_inline_ve_belge_olustur():
     assert any(b["tur"] == "code" for b in bl)
     assert "<b>" in inline_isaretle("**kalın**")
     with tempfile.TemporaryDirectory() as td:
-        md = Path(td) / "a.md"
-        md.write_text("# T\n\n**x** `y`\n", encoding="utf-8")
-        out = Path(td) / "out.pdf"
-        r = belge_olustur(md, out, baslik="Test")
+        with patch.dict(os.environ, {"SUPER_AGENT_WORKSPACE": td}):
+            md = Path(td) / "a.md"
+            md.write_text("# T\n\n**x** `y`\n", encoding="utf-8")
+            out = Path(td) / "out.pdf"
+            r = belge_olustur(md, out, baslik="Test")
         # reportlab yoksa txt fallback — yine de blok sayılır
         assert r.get("blok", 0) >= 1 or r.get("basarili")
 
 
 def test_csv_halusinasyon_reddi():
-    from super_agent.csv_arac import satir_dogrula, csv_yaz, birlestir_satirlar
+    from super_agent.csv_arac import satir_dogrula, csv_yaz
     ok, _ = satir_dogrula(
         {"isim": "Ada", "kanit_alintisi": "Ada Lovelace wrote notes"},
         "Ada Lovelace wrote notes on Babbage engine",
@@ -189,8 +191,9 @@ def test_csv_halusinasyon_reddi():
     )
     assert not bad and "kanit" in neden
     with tempfile.TemporaryDirectory() as td:
-        yol = Path(td) / "t.csv"
-        r = csv_yaz(yol, [{"isim": "A", "yil": "1"}], ["isim", "yil"])
+        with patch.dict(os.environ, {"SUPER_AGENT_WORKSPACE": td}):
+            yol = Path(td) / "t.csv"
+            r = csv_yaz(yol, [{"isim": "A", "yil": "1"}], ["isim", "yil"])
         assert r["basarili"] and yol.exists()
         assert "isim" in yol.read_text(encoding="utf-8-sig")
 

@@ -4,13 +4,18 @@ Varsayılan öğrenme sezgiseldir (LLM çağırmaz, hızlıdır). LLM_OGRENME=Tr
 LLM tabanlı bilgi damıtma da yapılabilir.
 """
 import json
+import logging
+import math
+import os
 import re
+from collections import Counter
 from pathlib import Path
 
 from . import knowledge as kb
 from . import config
 from .memory import ozet_cikar
 
+_LOGGER = logging.getLogger(__name__)
 URL_RE = re.compile(r"https?://[^\s)>\]\"']+")
 KOD_RE = re.compile(r"```([\w+#.-]*)\n(.*?)```", re.DOTALL)
 # 2.9.0: yalnızca AÇIK kalıcı tercih ifadeleri. Eskiden "olsun/kullan/önemli" da vardı ve
@@ -19,10 +24,56 @@ TERCIH_RE = re.compile(
     r"\b(her zaman|hiçbir zaman|hicbir zaman|bundan sonra|bundan böyle|genelde|tercih(?:im)?|severim|sevmiyorum)\b", re.IGNORECASE)
 ACIK_RE = re.compile(r"(?:unutma|hatırla|aklında tut|not al|kaydet)\s*[:,\-]?\s*(.+)", re.IGNORECASE | re.DOTALL)
 ISIM_RE = re.compile(r"\b(?:benim adım|adım|ismim)\s+([A-ZÇĞİÖŞÜa-zçğıöşü]{2,20})", re.IGNORECASE)
+_SECRET_PATTERNS = (
+    re.compile(r"(?im)(-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----)", re.DOTALL),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(
+        r"""(?i)(["']?[A-Z0-9_-]*(?:API[_-]?KEY|ACCESS[_-]?KEY|REFRESH[_-]?TOKEN|"""
+        r"""CLIENT[_-]?SECRET|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|JWT)[A-Z0-9_-]*["']?"""
+        r"""\s*[:=]\s*["']?)[^"'\s,;}{]+"""
+    ),
+    re.compile(r"(?i)([?&](?:key|api[_-]?key|token|access[_-]?token|password|secret)=)[^&\s]+"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}"),
+    re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE),
+)
+_OPAQUE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z0-9_+/=-]{40,})(?![A-Za-z0-9_])")
+
+
+def _high_entropy_token(value: str) -> bool:
+    counts = Counter(value)
+    entropy = -sum(
+        (count / len(value)) * math.log2(count / len(value))
+        for count in counts.values()
+    )
+    return entropy >= 4.0
+
+
+def _redact_sensitive(text: str) -> str:
+    redacted = str(text or "")
+    for pattern in _SECRET_PATTERNS:
+        redacted = pattern.sub("[REDACTED]", redacted)
+    return _OPAQUE_TOKEN_RE.sub(
+        lambda match: "[REDACTED]" if _high_entropy_token(match.group(1)) else match.group(1),
+        redacted,
+    )
+
+
+def _redact_value(value):
+    if isinstance(value, str):
+        return _redact_sensitive(value)
+    if isinstance(value, dict):
+        return {key: _redact_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    return value
 
 
 def _aktif() -> bool:
-    return config.ENABLE_LEARNING
+    return config.ENABLE_LEARNING and os.getenv("SUPER_AGENT_NO_LEARN", "").strip().lower() not in {
+        "1", "true", "yes", "on",
+    }
 
 
 def _cumleler(metin: str) -> list[str]:
@@ -48,6 +99,7 @@ def tur_ogren(role: str, content: str, session_id: str | None, meta: dict | None
     """Her konuşma turunda çağrılır: olayı kaydeder ve içinden tercih/isim/URL/kod çıkarır."""
     if not _aktif() or not (content or "").strip():
         return
+    content = _redact_sensitive(content)
     try:
         rol_ad = "Kullanıcı" if role == "user" else "Agent"
         etiket = " ".join(kb.anahtar_kelimeler(content, 6))
@@ -71,15 +123,18 @@ def tur_ogren(role: str, content: str, session_id: str | None, meta: dict | None
             kb.ekle("bilgi", f"Kullanıcının adı {m.group(1)}.", title="Kullanıcı", source="kullanıcı",
                     session=session_id, importance=3.0, anahtar="kullanici_adi")
     except Exception:
+        _LOGGER.exception("Conversation learning failed.")
         pass
 
 
 def arac_sonucu_ogren(ad: str, args: dict, sonuc: str, sure: float, session_id: str | None = None) -> None:
     """Her araç çağrısından sonra: başarı ölçümü + hata dersi + yazılan kodun özeti."""
+    args = _redact_value(args or {})
+    sonuc = _redact_sensitive(sonuc or "")
     try:
         arac_sonucu_skorla(ad, args or {}, sonuc or "", session_id)
     except Exception:
-        pass
+        _LOGGER.exception("Tool result scoring failed.")
     if not _aktif():
         return
     try:
@@ -102,12 +157,14 @@ def arac_sonucu_ogren(ad: str, args: dict, sonuc: str, sure: float, session_id: 
             try:
                 metin = yol.resolve().read_text(encoding="utf-8", errors="replace")
             except Exception:
+                _LOGGER.exception("Could not read the file for learning; using provided write content.")
                 metin = args.get("icerik", "")
             icerik = f"{ozet_cikar(yol, metin)}\n{metin[:800]}"
             kb.ekle("kod", icerik, title=yol.name, source=str(args["dosya_yolu"]), session=session_id,
                     importance=1.3, anahtar=f"kod:{yol.resolve()}",
                     tags=" ".join(kb.anahtar_kelimeler(metin, 6)))
     except Exception:
+        _LOGGER.exception("Tool result learning failed.")
         pass
 
 
@@ -116,6 +173,10 @@ def dokuman_ogren(kaynak: str, metin: str, baslik: str = "", kod_bloklari: list[
     """Bir makale/doküman/web sayfasını parçalayıp bilgi tabanına işler (kod örnekleriyle birlikte)."""
     if not _aktif():
         return {"parca": 0, "kod": 0}
+    kaynak = _redact_sensitive(kaynak)
+    metin = _redact_sensitive(metin)
+    baslik = _redact_sensitive(baslik)
+    konu = _redact_sensitive(konu)
     parca = 0
     etiket_konu = konu.strip()
     for i, p in enumerate(kb.parcala(metin)[:maks_parca]):
@@ -124,12 +185,14 @@ def dokuman_ogren(kaynak: str, metin: str, baslik: str = "", kod_bloklari: list[
             parca += 1
     kod = 0
     for blok in (kod_bloklari or [])[:80]:
-        blok = blok.strip()
+        blok = _redact_sensitive(blok).strip()
         if len(blok) < 8:
             continue
         if kb.ekle("kod_ornegi", blok[:1500], title=baslik or kaynak, source=kaynak,
                    importance=max(importance, 1.3), tags=f"{etiket_konu} {' '.join(kb.anahtar_kelimeler(blok, 5))}".strip()):
             kod += 1
+    if parca or kod:
+        kb.bakim()
     return {"parca": parca, "kod": kod}
 
 
@@ -156,6 +219,9 @@ def gorev_ogren(istek: str, sonuc: str, adimlar: list[dict], basarili: bool, sur
     """Görev bitince: sonuç özeti, başarılı yöntem (plan) veya başarısızlık dersi saklar."""
     if not _aktif():
         return
+    istek = _redact_sensitive(istek)
+    sonuc = _redact_sensitive(sonuc)
+    adimlar = _redact_value(adimlar)
     try:
         kb.olcum_ekle("gorev", istek[:80], sure, basarili)
         etiket = " ".join(kb.anahtar_kelimeler(istek, 6))
@@ -173,11 +239,15 @@ def gorev_ogren(istek: str, sonuc: str, adimlar: list[dict], basarili: bool, sur
         if config.LLM_OGRENME:
             llm_ile_damitla(f"Kullanıcı: {istek}\nAgent: {sonuc}", session_id)
     except Exception:
+        _LOGGER.exception("Task learning failed.")
         pass
 
 
 def llm_ile_damitla(metin: str, session_id: str | None = None) -> list[str]:
     """LLM ile metinden kalıcı, tekrar kullanılabilir bilgiler çıkarır ve saklar."""
+    if not _aktif():
+        return []
+    metin = _redact_sensitive(metin)
     from .llm import ollama_chat
     mesajlar = [
         {"role": "system", "content": "Verilen konuşma/metinden gelecekte işe yarayacak KALICI bilgileri çıkar: "
@@ -188,6 +258,7 @@ def llm_ile_damitla(metin: str, session_id: str | None = None) -> list[str]:
     try:
         yanit = ollama_chat(config.OGRENME_MODELI, mesajlar, temperature=0.1, num_predict=300).get("content", "")
     except Exception:
+        _LOGGER.exception("Distillation model request failed.")
         return []
     bilgiler = []
     for satir in yanit.splitlines():
@@ -231,6 +302,7 @@ def _skor_yukle() -> dict:
         if _SKOR_DOSYA.is_file():
             return json.loads(_SKOR_DOSYA.read_text(encoding="utf-8"))
     except Exception:
+        _LOGGER.exception("Strategy score load failed.")
         pass
     return {"strateji": {}, "toplam_odul": 0, "toplam_ceza": 0}
 
@@ -240,6 +312,7 @@ def _skor_kaydet(d: dict) -> None:
         _SKOR_DOSYA.parent.mkdir(parents=True, exist_ok=True)
         _SKOR_DOSYA.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
+        _LOGGER.exception("Strategy score save failed.")
         pass
 
 
@@ -268,6 +341,7 @@ def odul_ceza(anahtar: str, puan: int, neden: str = "", session_id: str | None =
                 tags=anahtar,
             )
     except Exception:
+        _LOGGER.exception("Strategy score note persistence failed.")
         pass
     return float(kayit["skor"])
 

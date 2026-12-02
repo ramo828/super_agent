@@ -2,7 +2,7 @@ from pathlib import Path
 import os
 
 # Merkezi sürüm — her düzenleme turunda artırılır. main.py banner ve README bunu kullanır.
-VERSION = "2.17.0"
+VERSION = "2.21.0"
 
 # Tüm dosya/klasör işlemlerinin kökü (kullanıcı açıkça farklı bir yol vermedikçe)
 PROJECT_ROOT = Path.cwd().resolve()
@@ -27,8 +27,8 @@ AYNI_HATA_LIMITI = int(os.getenv("SUPER_AGENT_AYNI_HATA_LIMITI", "3"))
 NO_PROXY = {"http": None, "https": None}
 MAX_EXECUTOR_ADIM = 12
 SESSIONS_DIR = Path("sessions")
-SESSIONS_DIR.mkdir(exist_ok=True, parents=True)
 AKTIF_PROJE_DOSYASI = SESSIONS_DIR / "aktif_proje.json"
+HARDWARE_PROFILE_FILE = SESSIONS_DIR / "hardware_profile.json"
 
 # --- Komut güvenliği (2.9.0) ---
 # sudo/su/pkexec/doas agent tarafından ASLA çalıştırılmaz (parola isteyip kilitlenir, tehlikelidir).
@@ -40,7 +40,6 @@ KOMUT_ZAMAN_ASIMI = int(os.getenv("SUPER_AGENT_KOMUT_TIMEOUT", "60"))
 # 2.10.0: adım / araç duvar saati (sn)
 ADIM_DUVAR_SN = int(os.getenv("SUPER_AGENT_ADIM_DUVAR", "300"))
 MAX_SUREC = int(os.getenv("SUPER_AGENT_MAX_SUREC", "8"))
-ARAC_DUVAR_SN = int(os.getenv("SUPER_AGENT_ARAC_DUVAR", "120"))
 
 HISTORY_LIMIT = 30
 CONTEXT_TURNS = 8
@@ -78,24 +77,18 @@ OGRENME_MODELI = os.getenv("SUPER_AGENT_LEARN_MODEL", EXECUTOR_MODEL)
 
 WEB_TIMEOUT = 25
 WEB_MAKS_BAYT = 8_000_000
-WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) SuperAgent/2.16"
+WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) SuperAgent/2.20"
 DOKUMAN_MAKS_SAYFA = 60
 DOKUMAN_MAKS_SURE = 300
-EKLENTI_KLASORU = Path("eklentiler")
-EKLENTI_KLASORU.mkdir(exist_ok=True, parents=True)
+EKLENTI_KLASORU = Path(os.getenv(
+    "SUPER_AGENT_PLUGIN_DIR", str(Path.home() / ".super_agent" / "plugins")
+)).expanduser()
 SKILLS_DIR = Path(os.getenv("SUPER_AGENT_SKILLS_DIR", str(Path.home() / ".super_agent" / "skills"))).expanduser()
 
 CLI_RENK = os.getenv("SUPER_AGENT_CLI_RENK", "1") != "0"
 
 # 2.12.0: kalıcı çalışma klasörü
 RUNS_DIR = Path(os.getenv("SUPER_AGENT_RUNS_DIR", "runs"))
-RUNS_DIR.mkdir(exist_ok=True, parents=True)
-
-# 2.13.0: model yükseltme profili
-# sadece_yerel | yerel_buyuk_izinli | bulut_izinli
-YUKSELTME_PROFIL = os.getenv("SUPER_AGENT_YUKSELTME", "yerel_buyuk_izinli")
-YUKSELTME_BUTCE_USD = float(os.getenv("SUPER_AGENT_BUTCE_USD", "5"))
-DENEME_BUTCESI = int(os.getenv("SUPER_AGENT_DENEME_BUTCESI", "12"))
 
 def get_runs_dir():
     p = Path(os.getenv("SUPER_AGENT_RUNS_DIR", str(RUNS_DIR)))
@@ -105,7 +98,9 @@ def get_runs_dir():
 # 2.16: kullanıcı projeleri agent kaynak klasöründen ayrı
 # Varsayılan: PROJECT_ROOT (eski davranış). İzolasyon için SUPER_AGENT_WORKSPACE=~/super_agent_projects
 WORKSPACE = Path(os.getenv("SUPER_AGENT_WORKSPACE", str(PROJECT_ROOT))).expanduser()
-try:
-    WORKSPACE.mkdir(parents=True, exist_ok=True)
-except Exception:
-    pass
+
+
+def ensure_runtime_dirs() -> None:
+    """Create runtime directories only when the application is explicitly started."""
+    for path in (SESSIONS_DIR, RUNS_DIR, WORKSPACE):
+        path.mkdir(parents=True, exist_ok=True)

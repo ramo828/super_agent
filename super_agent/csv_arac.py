@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import csv
-import json
 import re
 import unicodedata
 from pathlib import Path
+
+from .guvenlik import yol_guvenli
 
 
 def _norm_isim(s: str) -> str:
@@ -39,7 +40,10 @@ def satir_dogrula(satir: dict, kaynak_parca: str, zorunlu: list[str] | None = No
 
 def csv_yaz(yol: str | Path, satirlar: list[dict], kolonlar: list[str] | None = None,
             ayrac: str = ",", kodlama: str = "utf-8-sig") -> dict:
-    yol = Path(yol)
+    try:
+        yol = yol_guvenli(yol, yazma=True)
+    except PermissionError as exc:
+        return {"basarili": False, "hata": str(exc)}
     yol.parent.mkdir(parents=True, exist_ok=True)
     if not satirlar and not kolonlar:
         return {"basarili": False, "hata": "boş veri"}

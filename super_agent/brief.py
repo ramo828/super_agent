@@ -133,7 +133,6 @@ def sezgisel_brief(istek: str) -> dict:
     """Regex yedek — LLM yok/başarısızken."""
     b = _varsayilan_brief(istek)
     n = tr_normalize(istek or "").lower()
-    t = (istek or "").lower()
 
     if re.search(r"\b(kitap|book|handbook|kilavuz|kılavuz)\b", n) or re.search(r"\b\d+\s*sayfa", n):
         b["gorev_turu"] = "kitap"

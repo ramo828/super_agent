@@ -5,12 +5,17 @@ Bu modüldeki hiçbir fonksiyon hata fırlatmaz (hafıza hatası araçları bozm
 """
 import ast
 import json
+import logging
 import os
+import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 
 from .config import ENABLE_PROJECT_MEMORY, PROJECT_MEMORY_FILE
 
+_LOGGER = logging.getLogger(__name__)
+_MEMORY_LOCK = threading.RLock()
 MAKS_DOSYA_KAYDI = 200
 MAKS_OZET_KARAKTER = 300
 MAKS_ANALIZ_KARAKTER = 500_000
@@ -28,15 +33,28 @@ def hafiza_yukle() -> dict:
             if isinstance(veri, dict) and isinstance(veri.get("dosyalar"), dict):
                 return veri
     except Exception:
+        _LOGGER.exception("Project memory load failed.")
         pass
     return _bos_hafiza()
 
 
 def _hafiza_kaydet(veri: dict) -> None:
     PROJECT_MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    gecici = PROJECT_MEMORY_FILE.with_name(PROJECT_MEMORY_FILE.name + ".tmp")
-    gecici.write_text(json.dumps(veri, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(gecici, PROJECT_MEMORY_FILE)
+    gecici = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=PROJECT_MEMORY_FILE.parent,
+            prefix=f".{PROJECT_MEMORY_FILE.name}.", suffix=".tmp", delete=False,
+        ) as dosya:
+            json.dump(veri, dosya, ensure_ascii=False, indent=2)
+            dosya.flush()
+            os.fsync(dosya.fileno())
+            gecici = Path(dosya.name)
+        os.replace(gecici, PROJECT_MEMORY_FILE)
+    except Exception:
+        if gecici and gecici.exists():
+            gecici.unlink()
+        raise
 
 
 def _gorunen_yol(yol: Path) -> str:
@@ -144,6 +162,11 @@ def ozet_cikar(yol: Path, metin: str) -> str:
 
 def dosya_hafizasina_yaz(yol: Path, islem: str, metin: str | None = None) -> None:
     """Dosya işlemini (okundu/yazıldı/eklendi) hafızaya işler. Asla hata fırlatmaz."""
+    with _MEMORY_LOCK:
+        _dosya_hafizasina_yaz(yol, islem, metin)
+
+
+def _dosya_hafizasina_yaz(yol: Path, islem: str, metin: str | None = None) -> None:
     if not ENABLE_PROJECT_MEMORY:
         return
     try:
@@ -177,6 +200,7 @@ def dosya_hafizasina_yaz(yol: Path, islem: str, metin: str | None = None) -> Non
 
         _hafiza_kaydet(veri)
     except Exception:
+        _LOGGER.exception("Project memory update failed.")
         pass
 
 
@@ -195,6 +219,7 @@ def proje_ozeti_metni(limit: int = 12, maks_karakter: int = 1500) -> str:
         ]
         return _kisalt_satirli("\n".join(satirlar), maks_karakter)
     except Exception:
+        _LOGGER.exception("Project summary generation failed.")
         return ""
 
 

@@ -5,7 +5,9 @@ onarım turları da boş klasörde bir şey üretemiyordu. Artık (1) plan dosya
 (2) onarım boş projeyi 'sıfırdan yaz' modunda doldurur.
 """
 import json
+import os
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 FASTAPI_SPEC = {"yigin": ["python", "web", "fastapi"], "ozet": "fastapi saat api, / html sayfa",
@@ -13,6 +15,19 @@ FASTAPI_SPEC = {"yigin": ["python", "web", "fastapi"], "ozet": "fastapi saat api
 
 MAIN_PY = ("from fastapi import FastAPI\nfrom fastapi.responses import HTMLResponse\napp = FastAPI()\n\n"
            "@app.get('/', response_class=HTMLResponse)\ndef index():\n    return '<h1>saat</h1>'\n")
+
+
+@contextmanager
+def _workspace(path):
+    previous = os.environ.get("SUPER_AGENT_WORKSPACE")
+    os.environ["SUPER_AGENT_WORKSPACE"] = str(path)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("SUPER_AGENT_WORKSPACE", None)
+        else:
+            os.environ["SUPER_AGENT_WORKSPACE"] = previous
 
 
 def _sahte_llm(monkey_modul, cevaplar):
@@ -35,6 +50,30 @@ def test_plan_sadece_klasor_dosya_yazmiyor():
     assert plan_dosya_yaziyor_mu([{"aciklama": "dosya_yaz: /tmp/x/main.py — api"}]) is True
     assert plan_dosya_yaziyor_mu([{"aciklama": "main.py dosyasını oluştur"}]) is True
     assert plan_dosya_yaziyor_mu(["Klasör oluşturma ve dosya yazma adımları"]) is False
+    assert plan_dosya_yaziyor_mu(["Hesap makinesi uygulaması ve test dosyası oluştur"]) is False
+
+
+def test_plan_test_istegi_tek_vague_adimi_somutlastirir():
+    import super_agent.planner as pl
+    eski, _ = _sahte_llm(pl, ['[{"id":1,"aciklama":"Hesap makinesi uygulaması ve test dosyası oluştur"}]'])
+    istek = "Komut satırında çalışan basit bir hesap makinesi uygulaması yaz ve test et"
+    spec = {
+        "yigin": [],
+        "ozet": istek,
+        "ozellikler": [],
+        "kisitlar": [],
+        "internet_arama": "yok",
+        "proje_adi": "hesap_makinesi",
+    }
+    try:
+        plan = pl.plan_olustur(istek, faz="proje", spec=spec)
+    finally:
+        pl.ollama_chat = eski
+
+    aciklamalar = [adim["aciklama"] for adim in plan]
+    assert any("main.py" in adim for adim in aciklamalar)
+    assert any("test_main.py" in adim for adim in aciklamalar)
+    assert any("komut_calistir" in adim and "unittest" in adim for adim in aciklamalar)
 
 
 def test_plan_tamamlanir_fastapi():
@@ -94,7 +133,8 @@ def test_onar_bos_proje_json():
         with tempfile.TemporaryDirectory() as td:
             kok = Path(td) / "clock"
             kok.mkdir()
-            r = on.onar(FASTAPI_SPEC, kok, {"durum": "bos_proje", "hatalar": "Proje klasörü boş"}, "fastapi saat api")
+            with _workspace(kok):
+                r = on.onar(FASTAPI_SPEC, kok, {"durum": "bos_proje", "hatalar": "Proje klasörü boş"}, "fastapi saat api")
             assert len(r["uygulanan"]) == 2, r
             assert "FastAPI()" in (kok / "main.py").read_text()
     finally:
@@ -110,7 +150,8 @@ def test_onar_bos_proje_farkli_anahtarlar():
         with tempfile.TemporaryDirectory() as td:
             kok = Path(td) / "c"
             kok.mkdir()
-            r = on.onar(FASTAPI_SPEC, kok, {"durum": "bos_proje"}, "fastapi saat api")
+            with _workspace(kok):
+                r = on.onar(FASTAPI_SPEC, kok, {"durum": "bos_proje"}, "fastapi saat api")
             assert r["uygulanan"] and (kok / "main.py").is_file(), r
     finally:
         on.ollama_chat = eski
@@ -124,7 +165,8 @@ def test_onar_bos_proje_json_yoksa_kod_blogu():
         with tempfile.TemporaryDirectory() as td:
             kok = Path(td) / "c"
             kok.mkdir()
-            r = on.onar(FASTAPI_SPEC, kok, {"durum": "bos_proje"}, "fastapi saat api")
+            with _workspace(kok):
+                r = on.onar(FASTAPI_SPEC, kok, {"durum": "bos_proje"}, "fastapi saat api")
             assert r["uygulanan"] and (kok / "main.py").is_file(), r
             assert cagri["n"] == 2
     finally:
@@ -139,7 +181,8 @@ def test_onar_bos_proje_proje_disina_yazma_reddedilir():
         with tempfile.TemporaryDirectory() as td:
             kok = Path(td) / "c"
             kok.mkdir()
-            r = on.onar(FASTAPI_SPEC, kok, {"durum": "bos_proje"}, "x")
+            with _workspace(kok):
+                r = on.onar(FASTAPI_SPEC, kok, {"durum": "bos_proje"}, "x")
             assert not r["uygulanan"] and not (Path(td) / "kacak.py").exists()
     finally:
         on.ollama_chat = eski
@@ -154,7 +197,8 @@ def test_onar_normal_hata_yolu_bozulmadi():
         with tempfile.TemporaryDirectory() as td:
             kok = Path(td)
             (kok / "main.py").write_text("prnt(1)\n")
-            r = on.onar({}, kok, {"durum": "kod_hatasi", "hatalar": "main.py:1: NameError"}, "x")
+            with _workspace(kok):
+                r = on.onar({}, kok, {"durum": "kod_hatasi", "hatalar": "main.py:1: NameError"}, "x")
             assert r["uygulanan"] and (kok / "main.py").read_text() == "print(1)\n"
     finally:
         on.ollama_chat = eski
@@ -194,7 +238,8 @@ def test_uctan_uca_bos_proje_doldurulur_ve_gecer():
             kok.mkdir()
             d1 = dogrula(str(kok), derin=False)
             assert d1["durum"] == "bos_proje"
-            r = on.onar(FASTAPI_SPEC, kok, d1, "fastapi saat api")
+            with _workspace(kok):
+                r = on.onar(FASTAPI_SPEC, kok, d1, "fastapi saat api")
             assert r["uygulanan"]
             d2 = dogrula(str(kok), derin=False)
             assert d2["durum"] in ("gecti", "ortam_eksik"), d2

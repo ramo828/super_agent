@@ -1,10 +1,31 @@
 import json
 import os
 import re
+import tempfile
 import uuid
 from datetime import datetime
+from pathlib import Path
 from .config import SESSIONS_DIR, HISTORY_LIMIT, CONTEXT_TURNS
 from . import learner
+
+
+def _atomik_json_yaz(yol: Path, veri: dict) -> None:
+    yol.parent.mkdir(parents=True, exist_ok=True)
+    gecici = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=yol.parent,
+            prefix=f".{yol.name}.", suffix=".tmp", delete=False,
+        ) as dosya:
+            json.dump(veri, dosya, ensure_ascii=False, indent=2)
+            dosya.flush()
+            os.fsync(dosya.fileno())
+            gecici = Path(dosya.name)
+        os.replace(gecici, yol)
+    finally:
+        if gecici and gecici.exists():
+            gecici.unlink()
+
 
 class SessionManager:
     def __init__(self):
@@ -15,7 +36,8 @@ class SessionManager:
         sid = str(uuid.uuid4())[:8]
         now = datetime.now().isoformat(timespec="seconds")
         data = {"ad": ad, "olusturma": now, "son_guncelleme": now, "history": []}
-        (SESSIONS_DIR / f"{sid}.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        _atomik_json_yaz(SESSIONS_DIR / f"{sid}.json", data)
         self.current_session_id = sid
         self.history = []
         return sid
@@ -67,8 +89,9 @@ class SessionManager:
         if not self.current_session_id:
             return
         try:
+            SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
             with open(SESSIONS_DIR / f"{self.current_session_id}.log.jsonl", "a", encoding="utf-8") as f:
-                f.write(json.dumps(tur, ensure_ascii=False) + "\n")
+                f.write(json.dumps(learner._redact_value(tur), ensure_ascii=False) + "\n")
         except Exception:
             pass
 
@@ -91,6 +114,7 @@ class SessionManager:
         if not self.current_session_id:
             return
         path = SESSIONS_DIR / f"{self.current_session_id}.json"
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
         now = datetime.now().isoformat(timespec="seconds")
         if path.exists():
             try:
@@ -99,10 +123,8 @@ class SessionManager:
                 data = {"ad": "Varsayılan", "olusturma": now}
         else:
             data = {"ad": "Varsayılan", "olusturma": now}
-        data["history"] = self.history[-HISTORY_LIMIT:]
+        data["history"] = learner._redact_value(self.history[-HISTORY_LIMIT:])
         data["son_guncelleme"] = now
-        gecici = path.with_name(path.name + ".tmp")  # atomik yazım: yarım dosya oturumu bozmasın
-        gecici.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(gecici, path)
+        _atomik_json_yaz(path, data)
 
 session_mgr = SessionManager()

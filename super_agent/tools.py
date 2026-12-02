@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 from pathlib import Path
 
 from . import config
@@ -123,8 +124,26 @@ def dosya_yaz(dosya_yolu: str, icerik: str, ekle: bool = False) -> str:
     try:
         yol = yol_guvenli(dosya_yolu, yazma=True)
         yol.parent.mkdir(parents=True, exist_ok=True)
-        with open(yol, "a" if ekle else "w", encoding="utf-8") as f:
-            f.write(icerik)
+        yeni_icerik = icerik.encode("utf-8")
+        if ekle and yol.exists():
+            yeni_icerik = yol.read_bytes() + yeni_icerik
+        py_compile_durumu = None
+        if yol.suffix.lower() == ".py":
+            try:
+                kaynak = yeni_icerik.decode("utf-8")
+                compile(kaynak, str(yol), "exec")
+                py_compile_durumu = "ok"
+            except (UnicodeDecodeError, SyntaxError) as e:
+                return _json({"basarili": False, "dogrulandi": False,
+                              "hata": f"Python sözdizimi/encoding doğrulaması başarısız: {e}",
+                              "py_compile": "fail"})
+        elif yol.suffix.lower() == ".json":
+            try:
+                json.loads(yeni_icerik.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                return _json({"basarili": False, "dogrulandi": False,
+                              "hata": f"JSON doğrulaması başarısız: {e}"})
+        _atomik_dosya_yaz(yol, icerik.encode("utf-8"), ekle)
         if not yol.is_file():
             return _json({"hata": f"Dosya yazıldı sanıldı ama diskte yok: {yol}"})
         dosya_hafizasina_yaz(yol, "eklendi" if ekle else "yazıldı", None if ekle else icerik)
@@ -132,17 +151,8 @@ def dosya_yaz(dosya_yolu: str, icerik: str, ekle: bool = False) -> str:
                  "boyut": len(icerik), "dogrulandi": True}
         if yol.suffix in (".cpp", ".h", ".hpp", ".c", ".qml", ".js", ".rs", ".go", ".java", ".kt", ".dart")                 and icerik.count("{") != icerik.count("}"):
             sonuc["uyari"] = f"süslü parantez dengesiz ({icerik.count('{')} açık / {icerik.count('}')} kapalı); içerik yarım kalmış olabilir"
-        # Python syntax gate
-        if yol.suffix == ".py":
-            import py_compile
-            try:
-                py_compile.compile(str(yol), doraise=True)
-                sonuc["py_compile"] = "ok"
-            except py_compile.PyCompileError as e:
-                sonuc["basarili"] = False
-                sonuc["dogrulandi"] = False
-                sonuc["hata"] = f"py_compile başarısız: {e}"
-                sonuc["py_compile"] = "fail"
+        if py_compile_durumu:
+            sonuc["py_compile"] = py_compile_durumu
         return _json(sonuc)
     except PermissionError as e:
         return _json({"hata": str(e)})
@@ -203,6 +213,22 @@ def _kirp(metin: str, n: int) -> str:
     return metin[:bas] + f"\n…[{len(metin) - n} karakter atlandı]…\n" + metin[-(n - bas):]
 
 
+def _sinirli_dosya_oku(dosya, limit: int) -> str:
+    dosya.flush()
+    boyut = dosya.seek(0, os.SEEK_END)
+    if boyut <= limit:
+        dosya.seek(0)
+        return dosya.read().decode("utf-8", errors="replace")
+    bas = limit // 3
+    dosya.seek(0)
+    ilk = dosya.read(bas)
+    dosya.seek(- (limit - bas), os.SEEK_END)
+    son = dosya.read(limit - bas)
+    return (ilk.decode("utf-8", errors="replace")
+            + f"\n…[{boyut - limit} byte atlandı]…\n"
+            + son.decode("utf-8", errors="replace"))
+
+
 def _aktif_proje_cwd() -> Path:
     """Aktif proje klasörü; yoksa PROJECT_ROOT."""
     try:
@@ -221,9 +247,7 @@ def _aktif_proje_cwd() -> Path:
 
 
 def _venv_yollari_rewrite(komut: str, cwd: Path) -> str:
-    """source .venv/bin/activate sonraki çağrıya taşınmaz; aynı komut içinde kalırsa sorun yok.
-    Açık .venv/bin/python|pip|uvicorn tercih edilir.
-    """
+    """Yalnızca komutun executable token'ını venv yoluna çevirir."""
     venv = cwd / ".venv"
     if not (venv / "bin").is_dir():
         return komut
@@ -231,11 +255,31 @@ def _venv_yollari_rewrite(komut: str, cwd: Path) -> str:
         return komut
     if re.search(r"\bsource\s+.*activate\b", komut) or re.search(r"\.\s+.*activate\b", komut):
         return komut
+    m = re.match(r"^(\s*)(pip3?|python3?|uvicorn)\b", komut)
+    if not m:
+        return komut
+    import shlex
+    executable = shlex.quote(str(venv / "bin" / m.group(2)))
+    return komut[:m.start(2)] + executable + komut[m.end(2):]
 
-    def _degistir(m):
-        return str(venv / "bin" / m.group(1))
 
-    return re.sub(r"(?<![/\w.])(pip3?|python3?|uvicorn)\b", _degistir, komut)
+def _atomik_dosya_yaz(yol: Path, icerik: bytes, ekle: bool) -> None:
+    if ekle and yol.exists():
+        icerik = yol.read_bytes() + icerik
+    mode = yol.stat().st_mode if yol.exists() else None
+    gecici = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=yol.parent, prefix=f".{yol.name}.", delete=False) as tmp:
+            tmp.write(icerik)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            gecici = Path(tmp.name)
+        if mode is not None:
+            os.chmod(gecici, mode)
+        os.replace(gecici, yol)
+    finally:
+        if gecici is not None and gecici.exists():
+            gecici.unlink()
 
 
 def komut_calistir(komut: str, zaman_asimi: int = 0, cwd: str = "") -> str:
@@ -276,52 +320,48 @@ def komut_calistir(komut: str, zaman_asimi: int = 0, cwd: str = "") -> str:
 
     komut = _venv_yollari_rewrite(komut or "", cwd_path)
 
-    env = os.environ.copy()
-    env.update({
-        "DEBIAN_FRONTEND": "noninteractive",
-        "GIT_TERMINAL_PROMPT": "0",
-        "PAGER": "cat",
-        "TERM": "dumb",
-        "PYTHONUNBUFFERED": "1",
-    })
-    venv_bin = cwd_path / ".venv" / "bin"
-    if venv_bin.is_dir():
-        env["PATH"] = str(venv_bin) + os.pathsep + env.get("PATH", "")
-        env["VIRTUAL_ENV"] = str(cwd_path / ".venv")
-
     proc = None
     try:
-        proc = subprocess.Popen(
-            ["/bin/bash", "-o", "pipefail", "-c", komut],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            cwd=str(cwd_path), env=env, start_new_session=True,
-        )
-        try:
-            out, err = proc.communicate(timeout=zaman_asimi)
-            return _json({
-                "komut": komut, "cwd": str(cwd_path), "cikis_kodu": proc.returncode,
-                "stdout": _kirp(out or "", 6000), "stderr": _kirp(err or "", 3000),
-            })
-        except subprocess.TimeoutExpired:
+        from .sandbox import apply_resource_limits, sandbox_command
+
+        sandboxed, env = sandbox_command(["/bin/bash", "-o", "pipefail", "-c", komut], cwd_path)
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            proc = subprocess.Popen(
+                sandboxed,
+                stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                cwd=str(cwd_path), env=env, start_new_session=True,
+                preexec_fn=apply_resource_limits,
+            )
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except Exception:
-                proc.kill()
-            out, err = proc.communicate()
-            return _json({
-                "komut": komut, "cwd": str(cwd_path), "cikis_kodu": 124, "zaman_asimi": True,
-                "stdout": _kirp(out or "", 3000), "stderr": _kirp(err or "", 1500),
-                "ipucu": (
-                    f"{zaman_asimi}sn içinde bitmedi. Sunucu/servis ise surec_baslat kullan; "
-                    "GUI/etkileşimli ise çalıştırma, derleyip doğrula. "
-                    "Aynı komutu tekrar deneme — arka plan aracı kullan."
-                ),
-            })
+                proc.wait(timeout=zaman_asimi)
+                out = _sinirli_dosya_oku(stdout, 6000)
+                err = _sinirli_dosya_oku(stderr, 3000)
+                return _json({
+                    "komut": komut, "cwd": str(cwd_path), "cikis_kodu": proc.returncode,
+                    "stdout": out, "stderr": err,
+                })
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                out = _sinirli_dosya_oku(stdout, 3000)
+                err = _sinirli_dosya_oku(stderr, 1500)
+                return _json({
+                    "komut": komut, "cwd": str(cwd_path), "cikis_kodu": 124, "zaman_asimi": True,
+                    "stdout": out, "stderr": err,
+                    "ipucu": (
+                        f"{zaman_asimi}sn içinde bitmedi. Sunucu/servis ise surec_baslat kullan; "
+                        "GUI/etkileşimli ise çalıştırma, derleyip doğrula. "
+                        "Aynı komutu tekrar deneme — arka plan aracı kullan."
+                    ),
+                })
     except Exception as e:
         if proc is not None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except Exception:
+            except ProcessLookupError:
                 pass
         return _json({"hata": str(e)})
 

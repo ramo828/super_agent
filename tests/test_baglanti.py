@@ -39,19 +39,26 @@ def test_yonlendirici_4gb_rol():
 
 def test_surec_baslat_kisa_basarili_komutu_basarisiz_saymaz():
     import json
+    import os
     import tempfile
     from super_agent import surec
 
     eski_log, eski_kayit = surec._LOG_DIR, surec._KAYIT_DOSYASI
+    eski_workspace = os.environ.get("SUPER_AGENT_WORKSPACE")
     with tempfile.TemporaryDirectory() as td:
         surec._LOG_DIR = Path(td) / "logs"
         surec._KAYIT_DOSYASI = Path(td) / "processes.json"
         surec._LOG_DIR.mkdir()
+        os.environ["SUPER_AGENT_WORKSPACE"] = td
         try:
             sonuc = json.loads(surec.surec_baslat("exit 0", cwd=td, hazir_mod="hemen"))
             hata = json.loads(surec.surec_baslat("exit 3", cwd=td, hazir_mod="hemen"))
         finally:
             surec._LOG_DIR, surec._KAYIT_DOSYASI = eski_log, eski_kayit
+            if eski_workspace is None:
+                os.environ.pop("SUPER_AGENT_WORKSPACE", None)
+            else:
+                os.environ["SUPER_AGENT_WORKSPACE"] = eski_workspace
 
     assert sonuc["cikis_kodu"] == 0
     assert sonuc["basarili"] is True

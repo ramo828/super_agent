@@ -3,7 +3,7 @@
 Asıl anlama anlayici.gorev_coz içinde LLM ile yapılır; bu modül LLM yokken/başarısızken devreye girer.
 
 Fazlar (yalnızca talep edilenler, kullanıcının belirttiği sırada):
-  arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_pdf
+  arastirma | proje_yaz | duzenle | test_ve_debug | dokumantasyon_pdf | hesaplama
 
 2.9.0:
 - Olumsuzluk: "pdf oluşturma", "test etme", "araştırma yapma", "PDF istemiyorum" artık o fazı tetiklemez
@@ -23,6 +23,7 @@ FAZLAR = (
     "test_ve_debug",
     "dokumantasyon_pdf",
     "sistem_gorevi",
+    "hesaplama",
 )
 
 _KALIPLAR: dict[str, list[str]] = {
@@ -31,6 +32,7 @@ _KALIPLAR: dict[str, list[str]] = {
         r"\bbilgi\s*topla", r"\bnedir\b", r"\bözellikleri", r"\bozellikleri",
         r"\bincele", r"\baraştırıp", r"\barastirip", r"\böğren\b", r"\bogren\b",
         r"\banaliz\s*et", r"\bkaynak\s*tara",
+        r"\bhukuk\w*|\bmevzuat\w*|\bkanun\w*|\byönetmelik\w*|\bcayma\s+hakkı\b|\blegal\b|\bstatute\b|\bconsumer\s+law\b",
         r"\bweb\s+üzerinden\b.{0,160}\b(?:bul|ara|araştır|arastir|find|search|verify)\b",
         r"\bonline\b.{0,80}\b(?:find|search|verify|research)\b",
     ],
@@ -45,6 +47,8 @@ _KALIPLAR: dict[str, list[str]] = {
         r"\b(kur|kurulum|hazırla|hazirla|geliştir|gelistir)\b",
         r"\b(api|endpoint|crud|servis|sunucu|server).{0,30}\b(kur|yaz|oluştur|olustur|yap|hazırla|hazirla)\b",
         r"\b(kur|yaz|oluştur|olustur|yap).{0,30}\b(api|endpoint|crud|servis|fastapi|flask)\b",
+        r"\bbuild\b.{0,30}\b(?:app|application|project|program|tool)\b",
+        r"\b(?:app|application|project|program|tool)\b.{0,30}\bbuild\b",
         r"\bfastapi\b", r"\bflask\b", r"\buvicorn\b",
     ],
     "duzenle": [
@@ -80,6 +84,11 @@ _KALIPLAR: dict[str, list[str]] = {
         r"\btcpdump\b", r"\bwireshark\b", r"\btshark\b", r"\bairmon\b",
         r"\blog\s*takip", r"\bsistem\s*bakım", r"\bsistem\s*bakim",
         r"\bmonitor\s*mod", r"\bkablosuz\b", r"\bwifi\b", r"\bwireless\b",
+    ],
+    "hesaplama": [
+        r"\bmatematik\w*|\bmath(?:ematics)?\b|\bhesapla(?:ma|mak)?\b|\bcalculate\b|\bsolve\b",
+        r"\bdenklem\w*|\bequation\w*|\bolas[ıi]l[ıi]k\w*|\bprobability\b|\bpercent(?:age)?\b|\by[üu]zde\b",
+        r"\b(?:çarpı|çarpma|çarp|carpi|carpma|carp|artı|arti|eksi|bölü|bolu|times|plus|minus|multiplied\s+by|divided\s+by)\b",
     ],
 }
 
@@ -157,8 +166,32 @@ def dinamik_adim_zinciri_cikar(istek: str) -> List[str]:
             seen.add(f)
             tekil.append(f)
 
+    build_app = bool(re.search(
+        r"\bbuild\b.{0,30}\b(?:app|application|project|program|tool)\b|"
+        r"\b(?:app|application|project|program|tool)\b.{0,30}\bbuild\b", t, re.I,
+    ))
+    if build_app and "proje_yaz" not in tekil:
+        tekil.append("proje_yaz")
+    if "hesaplama" in tekil and "proje_yaz" in tekil and not re.search(
+        r"\b(?:hesapla(?:ma|mak)?|calculate|solve|çöz|coz)\b", t, re.I,
+    ):
+        tekil.remove("hesaplama")
+    if build_app and "test_ve_debug" in tekil and not re.search(
+        r"\b(?:test|pytest|unittest|run|çalıştır|calistir|debug)\b", t, re.I,
+    ):
+        tekil.remove("test_ve_debug")
+    if "hesaplama" in tekil and "test_ve_debug" in tekil and not re.search(
+        r"\b(?:test|pytest|unittest|çalıştır|calistir|derle|build|debug)\b", t, re.I,
+    ):
+        tekil.remove("test_ve_debug")
+
     if not tekil:
-        if re.search(r"\b(api|fastapi|flask|endpoint|crud|sunucu|server|kur|yaz|oluştur|olustur|kod)\b", t):
+        if re.search(
+            r"\d\s*[+×*÷/]\s*\d|\d+\s*\([^)]*(?<![a-z])x\b|(?<![a-z])x\b.{0,24}=|=\s*x\b",
+            t, re.I,
+        ):
+            tekil = ["hesaplama"]
+        elif re.search(r"\b(api|fastapi|flask|endpoint|crud|sunucu|server|kur|yaz|oluştur|olustur|kod)\b", t):
             tekil = ["proje_yaz"]
         elif re.search(r"\b(nedir|ne\s+demek)\b", t):
             tekil = ["arastirma"]
@@ -176,12 +209,23 @@ def dinamik_adim_zinciri_cikar(istek: str) -> List[str]:
     if re.search(r"\b(çıktı\s*göster|cikti\s*goster|saat\s*göster|kan[ıi]t\s*göster)\b", t):
         if "test_ve_debug" not in tekil:
             tekil.append("test_ve_debug")
+    if "hesaplama" in tekil and "test_ve_debug" in tekil and not re.search(
+        r"\b(?:test|pytest|unittest|çalıştır|calistir|derle|build|debug)\b", t, re.I,
+    ):
+        tekil.remove("test_ve_debug")
     return tekil
 
 
 def internet_modu(istek: str) -> str:
     """'yok' | 'gerekirse' | 'zorunlu': kullanıcı internet araması istiyor mu?"""
     t = (istek or "").lower()
+    choice = re.search(r"(?im)^\s*kullanıcı tercihi:\s*([^\n.]*)", t)
+    if choice:
+        selected = choice.group(1)
+        if re.search(r"\b(hayır|hayir|no|offline|yok|kullanma|kullanılmasın|kullanilmasin)\b", selected):
+            return "yok"
+        if re.search(r"\b(evet|yes|internet|web|online|araştır|arastir|kullan)\b", selected):
+            return "zorunlu"
     m = re.search(r"\b(internet|web|google|online|çevrimiçi|cevrimici|net)\w*\b.{0,160}\b(ara|arama|araştır|arastir|bak|öğren|ogren|bul|find|search|verify)", t) \
         or re.search(r"\b(ara|araştır|arastir|bul|find|search|verify)\w*\b.{0,40}\b(internet|web|google)\w*", t)
     if not m:
@@ -197,6 +241,7 @@ def faz_aciklama(faz: str) -> str:
         "test_ve_debug": "Derleme, test, hata ayıklama",
         "dokumantasyon_pdf": "PDF / kılavuz / rapor",
         "sistem_gorevi": "Sistem/ağ komutları (izleme, tarama, yakalama, bakımlı süreçler)",
+        "hesaplama": "Matematiksel hesaplama ve doğrulama",
     }.get(faz, faz)
 
 

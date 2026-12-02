@@ -12,10 +12,12 @@
 Şema; fonksiyon imzasından (tip ipuçları + varsayılan değerler) otomatik üretilir.
 """
 import functools
+import hashlib
 import importlib
 import importlib.util
 import inspect
 import json
+import os
 import pkgutil
 import sys
 from pathlib import Path
@@ -168,19 +170,30 @@ def _sarmala(fn):
 
 
 def eklentileri_yukle() -> None:
-    """araclar/ paketindeki tüm modülleri ve EKLENTI_KLASORU içindeki .py dosyalarını yükler."""
+    """Çekirdek araçları yükler; dış eklentiler yalnızca açık ve hash allowlist ile yüklenir."""
     from . import araclar
     for m in pkgutil.iter_modules(araclar.__path__):
         try:
             importlib.import_module(f"{araclar.__name__}.{m.name}")
         except Exception as e:
             YUKLEME_HATALARI.append(f"araclar.{m.name}: {e}")
+    if os.getenv("SUPER_AGENT_ENABLE_PLUGINS") != "1":
+        return
+    izinli_hashler = {
+        value.strip().lower()
+        for value in os.getenv("SUPER_AGENT_PLUGIN_SHA256", "").split(",")
+        if value.strip()
+    }
     klasor = Path(config.EKLENTI_KLASORU)
     if klasor.is_dir():
         for dosya in sorted(klasor.glob("*.py")):
             if dosya.name.startswith("_"):
                 continue
             try:
+                digest = hashlib.sha256(dosya.read_bytes()).hexdigest()
+                if digest not in izinli_hashler:
+                    YUKLEME_HATALARI.append(f"eklentiler/{dosya.name}: SHA-256 izin listesinde değil")
+                    continue
                 spec = importlib.util.spec_from_file_location(f"eklenti_{dosya.stem}", dosya)
                 modul = importlib.util.module_from_spec(spec)
                 sys.modules[spec.name] = modul

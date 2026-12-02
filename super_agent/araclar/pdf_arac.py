@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from datetime import datetime
 
+from ..guvenlik import yol_guvenli
 from ..registry import arac
 
 
@@ -46,9 +47,13 @@ def _paragraflar(icerik: str) -> list[str]:
       parametreler={"dosya_yolu": "Kaydedilecek .pdf yolu", "baslik": "Belge başlığı",
                     "icerik": "Ana metin", "yazar": "Yazar"})
 def pdf_olustur(dosya_yolu: str, baslik: str = "Rapor", icerik: str = "", yazar: str = "Super Agent") -> str:
-    yol = Path(dosya_yolu).expanduser().resolve()
-    if not str(yol).lower().endswith(".pdf"):
+    yol = Path(dosya_yolu).expanduser()
+    if yol.suffix.lower() != ".pdf":
         yol = yol.with_suffix(".pdf")
+    try:
+        yol = yol_guvenli(yol, yazma=True)
+    except PermissionError as exc:
+        return json.dumps({"hata": str(exc)}, ensure_ascii=False)
     yol.parent.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -59,7 +64,7 @@ def pdf_olustur(dosya_yolu: str, baslik: str = "Rapor", icerik: str = "", yazar:
         from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Preformatted, HRFlowable
         from reportlab.pdfbase import pdfmetrics
         from reportlab.pdfbase.ttfonts import TTFont
-        from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
+        from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY
 
         font_name = "Helvetica"
         font_mono = "Courier"

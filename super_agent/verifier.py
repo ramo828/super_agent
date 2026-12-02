@@ -117,33 +117,29 @@ def _python_test_hatalari(test_dosyalari: list[Path], kaynak_dosyalari: list[Pat
 
 
 def png_cikti_dogrula(kok: Path) -> list[str]:
-    """Pixel-art / goruntu projelerinde en az bir gecerli PNG var mi?"""
+    """Validate generated PNG files; require output only for scripts that save generated Pillow images."""
     hatalar = []
     pngler = list(kok.glob("*.png")) + list(kok.glob("**/*.png"))
     pngler = [p for p in pngler if p.is_file() and "venv" not in p.parts and ".venv" not in p.parts]
     if not pngler:
         # main.py pillow kullaniyorsa PNG zorunlu
-        py_files = list(kok.glob("*.py"))
+        py_files = list(kok.rglob("*.py"))
         needs = False
         for pf in py_files:
+            if any(part in GURULTU for part in pf.relative_to(kok).parts):
+                continue
             try:
                 txt = pf.read_text(encoding="utf-8", errors="replace")
-            except Exception:
+            except OSError:
                 continue
-            if "pyqt" in txt.lower() or "pyside" in txt.lower():
-                hatalar.append(
-                    f"{pf.name}: Pixel art icin PyQt/PySide uygun degil; Pillow + PNG kullan. "
-                    "python3 -m venv .venv && .venv/bin/pip install pillow"
-                )
-            if "PIL" in txt or "pillow" in txt.lower() or "Image.new" in txt:
+            if re.search(r"\bImage\.new\s*\(", txt) and re.search(r"\.save\s*\(", txt):
                 needs = True
-            if "pixel" in txt.lower() and ("save" in txt.lower() or "png" in txt.lower()):
+            if re.search(r"pixel[\s_-]*art", txt, re.I) and re.search(r"\bsave\s*\(|\.png\b", txt, re.I):
                 needs = True
         if needs:
             hatalar.append(
-                "Pillow/pixel art kodu var ama hic PNG yok. "
-                "Scripti venv ile calistirip .png uret: "
-                "python3 -m venv .venv && .venv/bin/pip install pillow && .venv/bin/python main.py"
+                "Pillow görsel üretim kodu var ama PNG çıktısı bulunamadı. "
+                "Üretim betiğini çalıştır ve çıktının geçerli PNG olduğunu doğrula."
             )
         return hatalar
     for p in pngler[:5]:
@@ -221,7 +217,9 @@ def dil_tespit(kok: Path) -> list[str]:
         d.append("php")
     if kaynaklar(kok, ".rb"):
         d.append("ruby")
-    if list(kok.glob("*.sh")):
+    if kaynaklar(kok, ".pl"):
+        d.append("perl")
+    if kaynaklar(kok, ".sh"):
         d.append("shell")
     return d
 
@@ -255,6 +253,21 @@ def _qml_dengeli(txt: str) -> tuple[int, int, int, int]:
     return a, b, c, d
 
 
+def _fastapi_sqlite_kapi(metin: str, gorev: str = "") -> str | None:
+    text = (metin or "").lower()
+    gorev_text = (gorev or "").lower()
+    if "fastapi" not in text or "sqlalchemy" not in text:
+        return None
+    if "sqlite" not in text and "sqlite" not in gorev_text:
+        return None
+    if re.search(r"from\s+pydantic\s+import|import\s+pydantic", text, re.I) and "basemodel" in text:
+        return None
+    return (
+        "FastAPI/SQLAlchemy uyumsuzluğu: SQLite CRUD için SQLAlchemy sınıfları request body yerine "
+        "Pydantic BaseModel ile ayrılmalı; aynı SQLAlchemy modeline Pydantic schema olarak cast edilmemeli."
+    )
+
+
 def coklu_dil_dogrula(klasor: str | Path, derin: bool = True) -> dict:
     kok = Path(klasor).expanduser().resolve()
     if not kok.is_dir():
@@ -265,6 +278,17 @@ def coklu_dil_dogrula(klasor: str | Path, derin: bool = True) -> dict:
     komutlar, hata_parcalari, uyarilar = [], [], []
     ortam_eksik: list[str] = []
     ortam_detay: list[str] = []
+
+    for py_yolu in sorted(kok.rglob("*.py")):
+        if any(part in {".venv", "venv", "__pycache__"} for part in py_yolu.parts):
+            continue
+        try:
+            py_metin = py_yolu.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        py_hata = _fastapi_sqlite_kapi(py_metin)
+        if py_hata:
+            hata_parcalari.append(f"{py_yolu}: {py_hata}")
 
     def ortam_ekle(sinif: dict):
         for e in sinif["eksikler"]:
@@ -434,12 +458,23 @@ def coklu_dil_dogrula(klasor: str | Path, derin: bool = True) -> dict:
     if "php" in diller and shutil.which("php"):
         for f in kaynaklar(kok, ".php")[:10]:
             add(f'php -l "{f}"')
-    if "ruby" in diller and shutil.which("ruby"):
-        for f in kaynaklar(kok, ".rb")[:10]:
-            add(f'ruby -c "{f}"')
-    if "shell" in diller and shutil.which("bash"):
-        for f in sorted(kok.glob("*.sh"))[:10]:
-            add(f'bash -n "{f}"')
+    if "ruby" in diller:
+        if shutil.which("ruby"):
+            for f in kaynaklar(kok, ".rb")[:10]:
+                add(f'ruby -c "{f}"')
+        else:
+            ortam_ekle({"eksikler": ["ruby"], "ayrintilar": ["ruby çalışma zamanı kurulu değil"]})
+    if "perl" in diller:
+        if not shutil.which("perl"):
+            ortam_ekle({"eksikler": ["perl"], "ayrintilar": ["perl çalışma zamanı kurulu değil"]})
+        else:
+            uyarilar.append("Perl sözdizimi otomatik çalıştırılmadı; perl -c derleme bloklarını çalıştırabilir.")
+    if "shell" in diller:
+        if shutil.which("bash"):
+            for f in kaynaklar(kok, ".sh")[:10]:
+                add(f'bash -n "{f}"')
+        else:
+            ortam_ekle({"eksikler": ["bash"], "ayrintilar": ["bash çalışma zamanı kurulu değil"]})
 
     try:
         ogeler = json.loads(mevcut_dosyalari_listele(str(kok), recursive=True)).get("ogeler") or []

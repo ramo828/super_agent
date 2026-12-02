@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -41,6 +42,36 @@ def _run(cmd: list[str] | str, cwd: str | None = None, timeout: int = 120, env: 
         return {"kod": -1, "cikti": "zaman aşımı", "basarili": False}
     except Exception as e:
         return {"kod": -1, "cikti": str(e), "basarili": False}
+
+
+def _run_sandboxed(cmd: list[str], cwd: str, timeout: int = 120, env: dict | None = None) -> dict:
+    try:
+        from ..sandbox import apply_resource_limits, sandbox_command
+
+        workdir = Path(cwd).resolve()
+        sandboxed, clean_env = sandbox_command(cmd, workdir)
+        separator = sandboxed.index("--")
+        for key, value in (env or {}).items():
+            if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key):
+                raise ValueError(f"Invalid sandbox environment variable name: {key}")
+            sandboxed[separator:separator] = ["--setenv", key, str(value)]
+            clean_env[key] = str(value)
+            separator += 3
+        result = subprocess.run(
+            sandboxed,
+            cwd=str(workdir),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            preexec_fn=apply_resource_limits,
+        )
+        output = (result.stdout or "") + (result.stderr or "")
+        return {"kod": result.returncode, "cikti": output[-12000:], "basarili": result.returncode == 0}
+    except subprocess.TimeoutExpired:
+        return {"kod": -1, "cikti": "zaman aşımı", "basarili": False}
+    except Exception as exc:
+        return {"kod": -1, "cikti": f"Sandboxed execution failed: {exc}", "basarili": False}
 
 
 def _parse_debug_output(cikti: str) -> dict:
@@ -86,7 +117,15 @@ def _parse_debug_output(cikti: str) -> dict:
           "komutlar": "Debugger batch komutları (bt, info locals)",
       })
 def debugger_calistir(dil: str = "auto", hedef: str = ".", argumanlar: str = "", komutlar: str = "bt") -> str:
-    hedef_p = Path(hedef).expanduser()
+    from ..guvenlik import yol_guvenli
+
+    try:
+        hedef_p = yol_guvenli(hedef)
+        workspace = Path(os.getenv("SUPER_AGENT_WORKSPACE", str(config.PROJECT_ROOT))).expanduser().resolve()
+        hedef_p.relative_to(workspace)
+    except (PermissionError, ValueError) as exc:
+        return json.dumps({"hata": f"Debugger target must be inside the workspace: {exc}"}, ensure_ascii=False)
+    run_cwd = str(hedef_p if hedef_p.is_dir() else hedef_p.parent)
     dil = (dil or "auto").lower()
     if dil == "auto":
         suf = hedef_p.suffix.lower()
@@ -101,35 +140,45 @@ def debugger_calistir(dil: str = "auto", hedef: str = ".", argumanlar: str = "",
         if not py:
             return json.dumps({"hata": "python yok"}, ensure_ascii=False)
         if hedef_p.is_file() and hedef_p.suffix == ".py":
-            r = _run([py, "-m", "trace", "--trace", str(hedef_p)] + (argumanlar.split() if argumanlar else []), timeout=60)
+            r = _run_sandboxed(
+                [py, "-m", "trace", "--trace", str(hedef_p)] + (argumanlar.split() if argumanlar else []),
+                cwd=run_cwd,
+                timeout=60,
+            )
             # daha kullanışlı: derleme + çalıştırma hatası
-            r2 = _run([py, str(hedef_p)] + (argumanlar.split() if argumanlar else []), timeout=60)
+            r2 = _run_sandboxed(
+                [py, str(hedef_p)] + (argumanlar.split() if argumanlar else []),
+                cwd=run_cwd,
+                timeout=60,
+            )
             cikti_birikim.append(r2.get("cikti", ""))
             parsed = _parse_debug_output(r2.get("cikti", ""))
             return json.dumps({"dil": "python", "basarili": r2["basarili"], "cikti": r2["cikti"][-4000:], **parsed}, ensure_ascii=False)
-        r = _run([py, "-m", "pytest", str(hedef_p), "--tb=short", "-q"], timeout=120)
+        r = _run_sandboxed([py, "-m", "pytest", str(hedef_p), "--tb=short", "-q"], cwd=run_cwd, timeout=120)
         parsed = _parse_debug_output(r.get("cikti", ""))
         return json.dumps({"dil": "python", "basarili": r["basarili"], "cikti": r["cikti"][-4000:], **parsed}, ensure_ascii=False)
 
     if dil == "rust":
         env = {"RUST_BACKTRACE": "1"}
-        cwd = str(hedef_p if hedef_p.is_dir() else hedef_p.parent)
-        r = _run("cargo test -- --nocapture", cwd=cwd, timeout=180, env=env)
+        r = _run_sandboxed(["cargo", "test", "--", "--nocapture"], cwd=run_cwd, timeout=180, env=env)
         gdb = shutil.which("rust-gdb") or shutil.which("gdb")
         extra = ""
         if gdb and hedef_p.is_file() and os.access(hedef_p, os.X_OK):
-            r2 = _run([gdb, "-batch", "-ex", "run", "-ex", "bt", "-ex", "quit", str(hedef_p)], timeout=60)
+            r2 = _run_sandboxed(
+                [gdb, "-batch", "-ex", "run", "-ex", "bt", "-ex", "quit", str(hedef_p)],
+                cwd=run_cwd,
+                timeout=60,
+            )
             extra = r2.get("cikti", "")
         parsed = _parse_debug_output(r.get("cikti", "") + "\n" + extra)
         return json.dumps({"dil": "rust", "basarili": r["basarili"], "cikti": (r["cikti"] + extra)[-5000:], **parsed}, ensure_ascii=False)
 
     if dil == "go":
-        cwd = str(hedef_p if hedef_p.is_dir() else hedef_p.parent)
         dlv = shutil.which("dlv")
         if dlv:
-            r = _run([dlv, "test", "--", "-test.v"], cwd=cwd, timeout=120)
+            r = _run_sandboxed([dlv, "test", "--", "-test.v"], cwd=run_cwd, timeout=120)
         else:
-            r = _run("go test -race ./...", cwd=cwd, timeout=120)
+            r = _run_sandboxed(["go", "test", "-race", "./..."], cwd=run_cwd, timeout=120)
         parsed = _parse_debug_output(r.get("cikti", ""))
         return json.dumps({"dil": "go", "basarili": r["basarili"], "cikti": r["cikti"][-5000:], **parsed}, ensure_ascii=False)
 
@@ -138,9 +187,13 @@ def debugger_calistir(dil: str = "auto", hedef: str = ".", argumanlar: str = "",
         if not gdb:
             return json.dumps({"hata": "gdb/lldb yok"}, ensure_ascii=False)
         if "lldb" in gdb:
-            r = _run([gdb, "-b", "-o", "run", "-o", "bt", "-o", "quit", str(hedef_p)], timeout=60)
+            r = _run_sandboxed([gdb, "-b", "-o", "run", "-o", "bt", "-o", "quit", str(hedef_p)], cwd=run_cwd, timeout=60)
         else:
-            r = _run([gdb, "-batch", "-ex", "run", "-ex", "bt", "-ex", "info locals", "-ex", "quit", str(hedef_p)], timeout=60)
+            r = _run_sandboxed(
+                [gdb, "-batch", "-ex", "run", "-ex", "bt", "-ex", "info locals", "-ex", "quit", str(hedef_p)],
+                cwd=run_cwd,
+                timeout=60,
+            )
         parsed = _parse_debug_output(r.get("cikti", ""))
         return json.dumps({"dil": dil, "basarili": r["basarili"], "cikti": r["cikti"][-5000:], **parsed}, ensure_ascii=False)
 
@@ -148,27 +201,35 @@ def debugger_calistir(dil: str = "auto", hedef: str = ".", argumanlar: str = "",
         node = shutil.which("node")
         if not node:
             return json.dumps({"hata": "node yok"}, ensure_ascii=False)
-        r = _run([node, "--trace-warnings", str(hedef_p)] + (argumanlar.split() if argumanlar else []), timeout=60)
+        r = _run_sandboxed(
+            [node, "--trace-warnings", str(hedef_p)] + (argumanlar.split() if argumanlar else []),
+            cwd=run_cwd,
+            timeout=60,
+        )
         parsed = _parse_debug_output(r.get("cikti", ""))
         return json.dumps({"dil": "node", "basarili": r["basarili"], "cikti": r["cikti"][-4000:], **parsed}, ensure_ascii=False)
 
     if dil in ("flutter", "dart"):
         if shutil.which("flutter") and dil == "flutter":
-            r = _run(["flutter", "test"], cwd=str(hedef_p if hedef_p.is_dir() else hedef_p.parent), timeout=180)
+            r = _run_sandboxed(["flutter", "test"], cwd=run_cwd, timeout=180)
         elif shutil.which("dart"):
-            r = _run(["dart", "test"], cwd=str(hedef_p if hedef_p.is_dir() else hedef_p.parent), timeout=120)
+            r = _run_sandboxed(["dart", "test"], cwd=run_cwd, timeout=120)
         else:
             return json.dumps({"hata": "flutter/dart yok"}, ensure_ascii=False)
         parsed = _parse_debug_output(r.get("cikti", ""))
         return json.dumps({"dil": dil, "basarili": r["basarili"], "cikti": r["cikti"][-5000:], **parsed}, ensure_ascii=False)
 
     if dil == "shell":
-        r = _run(["bash", "-x", str(hedef_p)], timeout=60)
+        r = _run_sandboxed(["bash", "-x", str(hedef_p)], cwd=run_cwd, timeout=60)
         parsed = _parse_debug_output(r.get("cikti", ""))
         return json.dumps({"dil": "shell", "basarili": r["basarili"], "cikti": r["cikti"][-4000:], **parsed}, ensure_ascii=False)
 
     if dil == "dotnet" and shutil.which("dotnet"):
-        r = _run(["dotnet", "test", "--logger", "console;verbosity=detailed"], cwd=str(hedef_p if hedef_p.is_dir() else hedef_p.parent), timeout=180)
+        r = _run_sandboxed(
+            ["dotnet", "test", "--logger", "console;verbosity=detailed"],
+            cwd=run_cwd,
+            timeout=180,
+        )
         parsed = _parse_debug_output(r.get("cikti", ""))
         return json.dumps({"dil": "dotnet", "basarili": r["basarili"], "cikti": r["cikti"][-5000:], **parsed}, ensure_ascii=False)
 
@@ -181,37 +242,169 @@ def _adb() -> str | None:
     return shutil.which("adb")
 
 
+def _fastboot() -> str | None:
+    return shutil.which("fastboot")
+
+
+def _adb_devices(adb: str) -> list[dict[str, str]]:
+    result = _run([adb, "devices", "-l"], timeout=15)
+    devices = []
+    for line in (result.get("cikti") or "").splitlines()[1:]:
+        fields = line.strip().split()
+        if len(fields) >= 2 and fields[1] in ("device", "unauthorized", "offline"):
+            devices.append({"serial": fields[0], "state": fields[1], "details": " ".join(fields[2:])})
+    return devices
+
+
+def _adb_target(adb: str, device_id: str = "") -> tuple[list[str] | None, dict | None]:
+    devices = _adb_devices(adb)
+    if device_id:
+        selected = next((device for device in devices if device["serial"] == device_id), None)
+        if not selected:
+            return None, {"hata": "İstenen ADB cihazı bağlı değil.", "cihazlar": devices}
+        if selected["state"] != "device":
+            return None, {"hata": f"ADB cihazı kullanılamıyor: {selected['state']}", "cihaz": selected}
+        return [adb, "-s", device_id], None
+    ready = [device for device in devices if device["state"] == "device"]
+    if len(ready) == 1:
+        return [adb, "-s", ready[0]["serial"]], None
+    if len(ready) > 1:
+        return None, {"hata": "Birden fazla cihaz bağlı; cihaz_id ile hedefi açıkça seç.", "cihazlar": ready}
+    return None, {"hata": "Yetkili/bağlı ADB cihazı bulunamadı.", "cihazlar": devices}
+
+
+def _android_output_path(path: str) -> Path:
+    workspace = Path(config.WORKSPACE).expanduser().resolve()
+    target = Path(path).expanduser()
+    target = target if target.is_absolute() else workspace / target
+    resolved = target.resolve()
+    if resolved != workspace and workspace not in resolved.parents:
+        raise ValueError(f"Android çıktısı yalnızca çalışma alanına kaydedilebilir: {workspace}")
+    return resolved
+
+
+def _confirm_android_change(device_id: str, description: str) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input(
+            f"Android cihaz {device_id} üzerinde değişiklik: {description}. Devam edilsin mi? [e/H] "
+        ).strip().lower()
+    except EOFError:
+        return False
+    return answer in ("e", "evet", "y", "yes")
+
+
+def _redact_android_output(text: str) -> str:
+    value = re.sub(
+        r"(?i)\b(authorization|password|passwd|token|secret|api[_ -]?key)\b"
+        r"(\s*[:=]\s*)(?:Bearer\s+)?[^\s,;]+",
+        r"\1\2[REDACTED]",
+        text,
+    )
+    value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", value)
+    value = re.sub(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", "[REDACTED_EMAIL]", value, flags=re.I)
+    value = re.sub(
+        r"(?i)\b(phone|mobile|telephone|msisdn)\b(\s*[:=]\s*)[+()\d.\-\s]{7,24}",
+        r"\1\2[REDACTED_PHONE]",
+        value,
+    )
+    value = re.sub(r"(?<!\w)\+\d[\d().\-\s]{6,}\d(?!\w)", "[REDACTED_PHONE]", value)
+    value = re.sub(
+        r"(?im)\b(ssid|bssid|mac(?: address)?)\b(\s*[:=]\s*)[^\s,;]+",
+        r"\1\2[REDACTED]",
+        value,
+    )
+    return value
+
+
 @arac("Bağlı Android cihazları ve ekran/API bilgisi listeler.",
       grup="adb", anahtar=("adb", "cihaz", "android", "devices"),
-      parametreler={})
-def adb_cihazlar_ve_bilgi() -> str:
+      parametreler={"cihaz_id": "Birden fazla cihaz varsa açıkça seçilecek seri"})
+def adb_cihazlar_ve_bilgi(cihaz_id: str = "") -> str:
     adb = _adb()
     if not adb:
         return json.dumps({"hata": "adb kurulu değil", "oneri": "android-tools-adb veya platform-tools kur"}, ensure_ascii=False)
-    r = _run([adb, "devices", "-l"])
-    if "device" not in r["cikti"] and "emulator" not in r["cikti"]:
-        return json.dumps({"cihazlar": [], "uyari": "Bağlı cihaz yok. USB hata ayıklama veya emülatör başlat.", "cikti": r["cikti"]}, ensure_ascii=False)
-    info = {"devices_raw": r["cikti"], "android_version": None, "api": None, "wm_size": None, "wm_density": None}
+    devices = _adb_devices(adb)
+    if not cihaz_id and len([device for device in devices if device["state"] == "device"]) != 1:
+        return json.dumps({"cihazlar": devices, "uyari": "Tek cihaz seçilemiyorsa cihaz_id ile açıkça hedef seç."}, ensure_ascii=False)
+    base, error = _adb_target(adb, cihaz_id)
+    if error:
+        return json.dumps(error, ensure_ascii=False)
+    info = {"cihaz_id": base[2], "android_version": None, "api": None, "wm_size": None, "wm_density": None}
     for prop, args in (
-        ("android_version", [adb, "shell", "getprop", "ro.build.version.release"]),
-        ("api", [adb, "shell", "getprop", "ro.build.version.sdk"]),
-        ("wm_size", [adb, "shell", "wm", "size"]),
-        ("wm_density", [adb, "shell", "wm", "density"]),
+        ("android_version", base + ["shell", "getprop", "ro.build.version.release"]),
+        ("api", base + ["shell", "getprop", "ro.build.version.sdk"]),
+        ("wm_size", base + ["shell", "wm", "size"]),
+        ("wm_density", base + ["shell", "wm", "density"]),
     ):
         rr = _run(args, timeout=15)
         info[prop] = (rr.get("cikti") or "").strip()
     return json.dumps(info, ensure_ascii=False)
 
 
+@arac("Fastboot sürümünü ve bağlı bootloader cihazlarını listeler; cihaza yazmaz.",
+      grup="adb", anahtar=("fastboot", "bootloader", "android", "cihaz"),
+      parametreler={})
+def fastboot_cihazlari_listele() -> str:
+    fastboot = _fastboot()
+    if not fastboot:
+        return json.dumps({"hata": "fastboot kurulu değil", "oneri": "Android platform-tools kur"}, ensure_ascii=False)
+    version = _run([fastboot, "--version"], timeout=10)
+    devices = _run([fastboot, "devices", "-l"], timeout=15)
+    return json.dumps({
+        "basarili": version["basarili"] and devices["basarili"],
+        "version": version.get("cikti", "")[:300],
+        "cihazlar": [line.strip() for line in devices.get("cikti", "").splitlines() if line.strip()],
+        "guvenlik": "Yalnızca envanter sorgusu; flash, erase, unlock ve reboot işlemleri çalıştırılmaz.",
+    }, ensure_ascii=False)
+
+
+@arac("Android cihazdan sınırlı, salt-okunur tanılama bilgisi alır.",
+      grup="adb", anahtar=("adb", "android", "tanı", "tani", "battery", "paket", "depolama", "wifi", "bellek"),
+      parametreler={
+          "kategori": "system|battery|storage|packages|wifi|memory",
+          "cihaz_id": "Birden fazla cihaz varsa açıkça seçilecek seri",
+      })
+def adb_tanilama(kategori: str, cihaz_id: str = "") -> str:
+    adb = _adb()
+    if not adb:
+        return json.dumps({"hata": "adb kurulu değil"}, ensure_ascii=False)
+    base, error = _adb_target(adb, cihaz_id)
+    if error:
+        return json.dumps(error, ensure_ascii=False)
+    commands = {
+        "system": ["shell", "getprop", "ro.build.version.release"],
+        "battery": ["shell", "dumpsys", "battery"],
+        "storage": ["shell", "df", "-h", "/data"],
+        "packages": ["shell", "pm", "list", "packages", "-3"],
+        "wifi": ["shell", "cmd", "wifi", "status"],
+        "memory": ["shell", "dumpsys", "meminfo", "-summary"],
+    }
+    key = (kategori or "").lower()
+    if key not in commands:
+        return json.dumps({"hata": "kategori system|battery|storage|packages|wifi|memory olmalı"}, ensure_ascii=False)
+    result = _run(base + commands[key], timeout=30)
+    return json.dumps({
+        "basarili": result["basarili"],
+        "cihaz_id": base[2],
+        "kategori": key,
+        "cikti": _redact_android_output(result.get("cikti", ""))[:6000],
+    }, ensure_ascii=False)
+
+
 @arac("adb logcat ile çökme/ANR/Flutter hatalarını özetler.",
       grup="adb", anahtar=("logcat", "crash", "anr", "androidruntime"),
-      parametreler={"satir": "Son kaç satır (varsayılan 200)"})
-def adb_logcat_ve_crash(satir: int = 200) -> str:
+      parametreler={"satir": "Son kaç satır (varsayılan 200)", "cihaz_id": "Hedef cihaz seri"})
+def adb_logcat_ve_crash(satir: int = 200, cihaz_id: str = "") -> str:
     adb = _adb()
     if not adb:
         return json.dumps({"hata": "adb yok"}, ensure_ascii=False)
-    r = _run([adb, "logcat", "-d", "-t", str(int(satir) if satir else 200)], timeout=30)
-    cikti = r.get("cikti") or ""
+    base, error = _adb_target(adb, cihaz_id)
+    if error:
+        return json.dumps(error, ensure_ascii=False)
+    r = _run(base + ["logcat", "-d", "-t", str(max(1, min(int(satir or 200), 1000)))], timeout=30)
+    cikti = _redact_android_output(r.get("cikti") or "")
     satırlar = [ln for ln in cikti.splitlines() if re.search(
         r"FATAL EXCEPTION|AndroidRuntime|ANR in|Flutter|Dart|SIGSEGV|Fatal signal|Exception", ln, re.I
     )]
@@ -225,18 +418,20 @@ def adb_logcat_ve_crash(satir: int = 200) -> str:
 
 @arac("ADB ile cihaz ekran görüntüsü alır (PNG).",
       grup="adb", anahtar=("screencap", "ekran", "screenshot", "adb"),
-      parametreler={"dosya_yolu": "Kayıt yolu PNG"})
-def adb_ekran_goruntusu(dosya_yolu: str = "adb_screen.png") -> str:
+      parametreler={"dosya_yolu": "Çalışma alanı içindeki PNG yolu", "cihaz_id": "Hedef cihaz seri"})
+def adb_ekran_goruntusu(dosya_yolu: str = "adb_screen.png", cihaz_id: str = "") -> str:
     adb = _adb()
     if not adb:
         return json.dumps({"hata": "adb yok"}, ensure_ascii=False)
-    yol = Path(dosya_yolu).expanduser()
-    if not yol.is_absolute():
-        yol = Path.cwd() / yol
+    base, error = _adb_target(adb, cihaz_id)
+    if error:
+        return json.dumps(error, ensure_ascii=False)
     try:
-        r = subprocess.run([adb, "exec-out", "screencap", "-p"], capture_output=True, timeout=30)
+        yol = _android_output_path(dosya_yolu)
+        r = subprocess.run(base + ["exec-out", "screencap", "-p"], capture_output=True, timeout=30)
         if r.returncode != 0 or not r.stdout:
             return json.dumps({"hata": "screencap başarısız", "stderr": (r.stderr or b"")[:300].decode("utf-8", "ignore")}, ensure_ascii=False)
+        yol.parent.mkdir(parents=True, exist_ok=True)
         yol.write_bytes(r.stdout)
         return json.dumps({"basarili": True, "dosya": str(yol), "boyut": len(r.stdout)}, ensure_ascii=False)
     except Exception as e:
@@ -246,66 +441,92 @@ def adb_ekran_goruntusu(dosya_yolu: str = "adb_screen.png") -> str:
 @arac("ADB UI etkileşimi: tap, swipe, text, keyevent, am start, uiautomator dump.",
       grup="adb", anahtar=("tap", "swipe", "ui", "adb", "dokun"),
       parametreler={
-          "islem": "tap|swipe|text|keyevent|start|dump",
+          "islem": "dump|tap|swipe|text|keyevent|start (değişikliklerde terminal onayı gerekir)",
+          "cihaz_id": "Hedef cihaz seri",
           "x": "tap/swipe x", "y": "tap/swipe y",
           "x2": "swipe x2", "y2": "swipe y2", "ms": "swipe süre ms",
           "metin": "input text", "tus": "keyevent kodu",
           "aktivite": "am start bileşeni", "cikti_xml": "dump xml yolu",
       })
-def adb_ui_etkilesim(islem: str = "tap", x: int = 0, y: int = 0, x2: int = 0, y2: int = 0,
+def adb_ui_etkilesim(islem: str = "dump", x: int = 0, y: int = 0, x2: int = 0, y2: int = 0,
                      ms: int = 300, metin: str = "", tus: int = 0, aktivite: str = "",
-                     cikti_xml: str = "ui_dump.xml") -> str:
+                     cikti_xml: str = "ui_dump.xml", cihaz_id: str = "") -> str:
     adb = _adb()
     if not adb:
         return json.dumps({"hata": "adb yok"}, ensure_ascii=False)
+    base, error = _adb_target(adb, cihaz_id)
+    if error:
+        return json.dumps(error, ensure_ascii=False)
+    cihaz_id = base[2]
     islem = (islem or "tap").lower()
+    if islem not in ("tap", "swipe", "text", "keyevent", "start", "dump"):
+        return json.dumps({"hata": f"bilinmeyen islem: {islem}"}, ensure_ascii=False)
+    if islem != "dump":
+        details = {
+            "tap": f"ekranda ({x},{y}) noktasına dokun",
+            "swipe": f"ekranda ({x},{y}) noktasından ({x2},{y2}) noktasına kaydır",
+            "text": "cihaz ekranına metin gönder",
+            "keyevent": f"Android keyevent {tus} gönder",
+            "start": f"{aktivite} Android aktivitesini başlat",
+        }[islem]
+        if not _confirm_android_change(cihaz_id, details):
+            return json.dumps({"hata": "İşlem iptal edildi veya interaktif terminal onayı yok.", "onay_gerekli": True}, ensure_ascii=False)
     if islem == "tap":
-        r = _run([adb, "shell", "input", "tap", str(x), str(y)])
+        r = _run(base + ["shell", "input", "tap", str(x), str(y)])
     elif islem == "swipe":
-        r = _run([adb, "shell", "input", "swipe", str(x), str(y), str(x2), str(y2), str(ms)])
+        r = _run(base + ["shell", "input", "swipe", str(x), str(y), str(x2), str(y2), str(ms)])
     elif islem == "text":
         safe = re.sub(r"[^\w\s@.+\-]", "", metin or "").replace(" ", "%s")
-        r = _run([adb, "shell", "input", "text", safe])
+        r = _run(base + ["shell", "input", "text", safe])
     elif islem == "keyevent":
-        r = _run([adb, "shell", "input", "keyevent", str(tus)])
+        r = _run(base + ["shell", "input", "keyevent", str(tus)])
     elif islem == "start":
-        r = _run([adb, "shell", "am", "start", "-n", aktivite])
+        r = _run(base + ["shell", "am", "start", "-n", aktivite])
     elif islem == "dump":
         remote = "/sdcard/uidump.xml"
-        _run([adb, "shell", "uiautomator", "dump", remote], timeout=30)
-        local = Path(cikti_xml).expanduser()
-        r = _run([adb, "pull", remote, str(local)], timeout=30)
+        _run(base + ["shell", "uiautomator", "dump", remote], timeout=30)
+        local = _android_output_path(cikti_xml)
+        local.parent.mkdir(parents=True, exist_ok=True)
+        r = _run(base + ["pull", remote, str(local)], timeout=30)
         bounds = []
         if local.exists():
             txt = local.read_text(encoding="utf-8", errors="ignore")
             for m in re.finditer(r'text="([^"]*)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', txt):
-                bounds.append({"text": m.group(1), "bounds": [int(m.group(i)) for i in range(2, 6)]})
+                bounds.append({
+                    "text": _redact_android_output(m.group(1)),
+                    "bounds": [int(m.group(i)) for i in range(2, 6)],
+                })
             return json.dumps({"basarili": True, "xml": str(local), "ogeler": bounds[:80]}, ensure_ascii=False)
     else:
         return json.dumps({"hata": f"bilinmeyen islem: {islem}"}, ensure_ascii=False)
     return json.dumps({"basarili": r["basarili"], "cikti": r.get("cikti", "")[:500]}, ensure_ascii=False)
 
 
-@arac("APK yükler, uygulamayı başlatır ve logcat ile çökme kontrol eder.",
+@arac("İnteraktif terminal onayıyla APK yükler, uygulamayı başlatır ve logcat ile çökme kontrol eder.",
       grup="adb", anahtar=("apk", "install", "yukle", "android"),
-      parametreler={"apk_yolu": "APK dosyası", "paket": "Paket adı (başlatma)", "aktivite": "opsiyonel aktivite"})
-def adb_apk_yukle_ve_test(apk_yolu: str, paket: str = "", aktivite: str = "") -> str:
+      parametreler={"apk_yolu": "APK dosyası", "paket": "Paket adı (başlatma)", "aktivite": "opsiyonel aktivite", "cihaz_id": "Hedef cihaz seri"})
+def adb_apk_yukle_ve_test(apk_yolu: str, paket: str = "", aktivite: str = "", cihaz_id: str = "") -> str:
     adb = _adb()
     if not adb:
         return json.dumps({"hata": "adb yok"}, ensure_ascii=False)
+    base, error = _adb_target(adb, cihaz_id)
+    if error:
+        return json.dumps(error, ensure_ascii=False)
     apk = Path(apk_yolu).expanduser()
     if not apk.is_file():
         return json.dumps({"hata": f"APK yok: {apk}"}, ensure_ascii=False)
-    r = _run([adb, "install", "-r", str(apk)], timeout=120)
+    if not _confirm_android_change(base[2], f"APK yükle: {apk.name}" + (f" ve {paket} paketini başlat" if paket else "")):
+        return json.dumps({"hata": "İşlem iptal edildi veya interaktif terminal onayı yok.", "onay_gerekli": True}, ensure_ascii=False)
+    r = _run(base + ["install", "-r", str(apk)], timeout=120)
     if not r["basarili"] and "Success" not in r.get("cikti", ""):
         return json.dumps({"basarili": False, "asama": "install", "cikti": r["cikti"][-2000:]}, ensure_ascii=False)
     if paket and aktivite:
-        _run([adb, "shell", "am", "start", "-n", f"{paket}/{aktivite}"])
+        _run(base + ["shell", "am", "start", "-n", f"{paket}/{aktivite}"])
     elif paket:
-        _run([adb, "shell", "monkey", "-p", paket, "-c", "android.intent.category.LAUNCHER", "1"])
+        _run(base + ["shell", "monkey", "-p", paket, "-c", "android.intent.category.LAUNCHER", "1"])
     time.sleep(2)
-    logs = _run([adb, "logcat", "-d", "-t", "100"], timeout=20)
-    crash = [ln for ln in (logs.get("cikti") or "").splitlines()
+    logs = _run(base + ["logcat", "-d", "-t", "100"], timeout=20)
+    crash = [ln for ln in _redact_android_output(logs.get("cikti") or "").splitlines()
              if re.search(r"FATAL|AndroidRuntime|ANR|Flutter", ln, re.I)]
     return json.dumps({
         "basarili": len(crash) == 0,
@@ -361,13 +582,27 @@ def _resim_b64(yol_veya_url: str) -> tuple[str | None, str | None]:
     s = yol_veya_url.strip()
     try:
         if s.startswith("http://") or s.startswith("https://"):
-            req = urllib.request.Request(s, headers={"User-Agent": "SuperAgent/2.8"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = resp.read()
+            from ..safe_http import get as safe_http_get
+            response = safe_http_get(
+                s,
+                headers={"User-Agent": "SuperAgent/2.8"},
+                timeout=30,
+                max_bytes=12_000_000,
+            )
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if not content_type.startswith("image/"):
+                return None, "Yalnızca kamuya açık image/* URL'leri kabul edilir."
+            data = response.content
             return base64.b64encode(data).decode("ascii"), None
-        p = Path(s).expanduser()
+        from ..guvenlik import yol_guvenli
+        p = yol_guvenli(s, yazma=False)
         if not p.is_file():
             return None, f"dosya yok: {p}"
+        if p.suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}:
+            return None, "Yalnızca yaygın resim dosyaları analiz edilebilir."
+        if p.stat().st_size > 12_000_000:
+            return None, "Resim 12 MB sınırını aşıyor."
         return base64.b64encode(p.read_bytes()).decode("ascii"), None
     except Exception as e:
         return None, str(e)
@@ -425,9 +660,7 @@ def resim_analiz_et(kaynak: str, soru: str = "") -> str:
       grup="vision", anahtar=("ekran", "screenshot", "ekrangoruntusu", "grim", "scrot"),
       parametreler={"dosya_yolu": "PNG yolu", "kaynak": "masaustu|adb", "analiz": "true ise vision analiz"})
 def ekran_goruntusu_al(dosya_yolu: str = "ekran.png", kaynak: str = "masaustu", analiz: bool = False) -> str:
-    yol = Path(dosya_yolu).expanduser()
-    if not yol.is_absolute():
-        yol = Path.cwd() / yol
+    yol = _android_output_path(dosya_yolu)
     kaynak = (kaynak or "masaustu").lower()
     if kaynak == "adb":
         return adb_ekran_goruntusu(str(yol)) if not analiz else (
@@ -445,7 +678,7 @@ def ekran_goruntusu_al(dosya_yolu: str = "ekran.png", kaynak: str = "masaustu", 
     ]
     for cmd in tools:
         if shutil.which(cmd[0]):
-            r = _run(cmd, timeout=20)
+            _run(cmd, timeout=20)
             if yol.is_file() and yol.stat().st_size > 100:
                 out = {"basarili": True, "dosya": str(yol), "arac": cmd[0]}
                 if analiz:
@@ -493,7 +726,7 @@ def arayuz_ve_yapi_benzeri_kur(referans: str, hedef_klasor: str = "ui_benzer", d
         return json.dumps({"hata": "referans dosya/klasör geçersiz"}, ensure_ascii=False)
 
     dil = (dil or "qml").lower()
-    hedef = Path(hedef_klasor).expanduser()
+    hedef = _android_output_path(hedef_klasor) if yaz else Path(hedef_klasor).expanduser()
     if yaz:
         hedef.mkdir(parents=True, exist_ok=True)
     iskelet = {}
@@ -560,25 +793,23 @@ def arayuz_ve_yapi_benzeri_kur(referans: str, hedef_klasor: str = "ui_benzer", d
       grup="ses", anahtar=("ses", "kayıt", "kayit", "mikrofon", "whisper", "stt"),
       parametreler={"saniye": "Kayıt süresi", "dosya_yolu": "wav/mp3 yolu", "stt": "true ise konuşma-metin dene"})
 def ses_kaydet_ve_isle(saniye: int = 5, dosya_yolu: str = "kayit.wav", stt: bool = False) -> str:
-    yol = Path(dosya_yolu).expanduser()
-    if not yol.is_absolute():
-        yol = Path.cwd() / yol
+    yol = _android_output_path(dosya_yolu)
     saniye = max(1, min(int(saniye or 5), 120))
     kaydedildi = False
     arac = None
     # arecord
     if shutil.which("arecord"):
-        r = _run(["arecord", "-d", str(saniye), "-f", "cd", str(yol)], timeout=saniye + 10)
+        _run(["arecord", "-d", str(saniye), "-f", "cd", str(yol)], timeout=saniye + 10)
         kaydedildi = yol.is_file() and yol.stat().st_size > 100
         arac = "arecord"
     elif shutil.which("ffmpeg"):
-        r = _run(["ffmpeg", "-y", "-f", "alsa", "-i", "default", "-t", str(saniye), str(yol)], timeout=saniye + 15)
+        _run(["ffmpeg", "-y", "-f", "alsa", "-i", "default", "-t", str(saniye), str(yol)], timeout=saniye + 15)
         if not (yol.is_file() and yol.stat().st_size > 100):
-            r = _run(["ffmpeg", "-y", "-f", "pulse", "-i", "default", "-t", str(saniye), str(yol)], timeout=saniye + 15)
+            _run(["ffmpeg", "-y", "-f", "pulse", "-i", "default", "-t", str(saniye), str(yol)], timeout=saniye + 15)
         kaydedildi = yol.is_file() and yol.stat().st_size > 100
         arac = "ffmpeg"
     elif shutil.which("sox"):
-        r = _run(["sox", "-d", str(yol), "trim", "0", str(saniye)], timeout=saniye + 10)
+        _run(["sox", "-d", str(yol), "trim", "0", str(saniye)], timeout=saniye + 10)
         kaydedildi = yol.is_file() and yol.stat().st_size > 100
         arac = "sox"
 

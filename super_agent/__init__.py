@@ -1,1 +1,1 @@
-from .main import main, super_agent
+from .main import main as main, super_agent as super_agent

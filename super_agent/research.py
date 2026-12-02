@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from . import config
+from . import domain_packs
 from .llm import OllamaHata, json_cikar, ollama_chat
 
 _STOPWORDS = {
@@ -13,13 +14,37 @@ _STOPWORDS = {
     "yapmak", "yaz", "öğren", "ogren", "bul", "bulur",
 }
 
-
+_LEGAL_RE = re.compile(
+    r"\b(?:hukuk\w*|mevzuat\w*|kanun\w*|yönetmelik\w*|cayma\s+hakkı|legal|statute|regulation)\b",
+    re.I,
+)
 def _sanitize(text: str) -> str:
     text = re.sub(r"https?://\S+|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", " ", text or "")
     text = re.sub(r"(?i)\b(?:api[_ -]?key|token|password|secret)\b\s*[:=]\s*\S+", " ", text)
     text = re.sub(r"\b(?:sk|ghp|gho|github_pat)-[A-Za-z0-9_-]{10,}\b", " ", text, flags=re.I)
     text = re.sub(r"\b[A-Fa-f0-9]{32,}\b", " ", text)
     return text
+
+
+def is_legal_request(request: str) -> bool:
+    return bool(_LEGAL_RE.search(request or ""))
+
+
+def legal_queries(request: str) -> dict[str, list[str]]:
+    """Use a matching domain pack, otherwise build jurisdiction-neutral source queries."""
+    pack_queries = domain_packs.legal_queries(request)
+    if pack_queries is not None:
+        return pack_queries
+    fallback = fallback_queries(request)
+    terms = " ".join(fallback[0].split()[:5]) if fallback else ""
+    return {
+        "english": ["official primary legal source " + terms],
+        "local": ["resmî birincil hukuk kaynağı " + terms],
+    }
+
+
+def legal_official_fallbacks(request: str) -> list[str]:
+    return domain_packs.legal_official_fallbacks(request)
 
 
 def fallback_queries(request: str) -> list[str]:

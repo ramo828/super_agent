@@ -8,9 +8,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urldefrag
 
-import requests
-
 from . import config
+from .guvenlik import yol_guvenli
+from .safe_http import get as safe_http_get
 
 GOVDE_ATLA = {"script", "style", "noscript", "svg", "nav", "footer", "header", "form", "iframe"}
 BLOK = {"p", "div", "li", "br", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "pre", "table", "ul", "ol"}
@@ -92,16 +92,16 @@ def html_ayristir(html: str, taban_url: str = "") -> dict:
 
 
 def indir(url: str, timeout: int | None = None) -> tuple[bytes, str, str]:
-    """URL'yi indirir (boyut sınırlı). Döner: (içerik, content_type, son_url). Sistem proxy'leri kullanılır."""
-    with requests.get(url, headers={"User-Agent": config.WEB_USER_AGENT}, timeout=timeout or config.WEB_TIMEOUT,
-                      stream=True, allow_redirects=True) as r:
-        r.raise_for_status()
-        veri = bytearray()
-        for parca in r.iter_content(65536):
-            veri += parca
-            if len(veri) > config.WEB_MAKS_BAYT:
-                break
-        return bytes(veri), r.headers.get("Content-Type", "").lower(), r.url
+    """Public HTTP(S) URL'yi DNS-pinned, yönlendirme ve bayt sınırlarıyla indirir."""
+    r = safe_http_get(
+        url,
+        headers={"User-Agent": config.WEB_USER_AGENT},
+        timeout=timeout or config.WEB_TIMEOUT,
+        max_bytes=config.WEB_MAKS_BAYT,
+        allow_redirects=True,
+    )
+    r.raise_for_status()
+    return r.content, r.headers.get("Content-Type", "").lower(), r.url
 
 
 def _kodla(veri: bytes) -> str:
@@ -204,14 +204,18 @@ def metin_cikar(kaynak: str) -> dict:
         veri, ctype, son = indir(kaynak)
         uzanti = Path(son.split("?")[0]).suffix.lower()
         if "pdf" in ctype or uzanti == ".pdf":
-            gecici = Path(tempfile.mkdtemp()) / "indirilen.pdf"
-            gecici.write_bytes(veri)
-            return {"baslik": Path(son).name, "metin": _pdf_metin(gecici), "kodlar": [], "baglantilar": [], "tur": "pdf", "kaynak": son}
+            with tempfile.TemporaryDirectory() as gecici_dizin:
+                gecici = Path(gecici_dizin) / "indirilen.pdf"
+                gecici.write_bytes(veri)
+                metin = _pdf_metin(gecici)
+            return {"baslik": Path(son).name, "metin": metin, "kodlar": [], "baglantilar": [], "tur": "pdf", "kaynak": son}
         if uzanti in (".docx", ".pptx"):
-            gecici = Path(tempfile.mkdtemp()) / f"indirilen{uzanti}"
-            gecici.write_bytes(veri)
-            f = _docx_metin if uzanti == ".docx" else _pptx_metin
-            return {"baslik": Path(son).name, "metin": f(gecici), "kodlar": [], "baglantilar": [], "tur": uzanti[1:], "kaynak": son}
+            with tempfile.TemporaryDirectory() as gecici_dizin:
+                gecici = Path(gecici_dizin) / f"indirilen{uzanti}"
+                gecici.write_bytes(veri)
+                f = _docx_metin if uzanti == ".docx" else _pptx_metin
+                metin = f(gecici)
+            return {"baslik": Path(son).name, "metin": metin, "kodlar": [], "baglantilar": [], "tur": uzanti[1:], "kaynak": son}
         metin = _kodla(veri)
         if "html" in ctype or "<html" in metin[:2000].lower() or "<body" in metin[:3000].lower():
             h = html_ayristir(metin, son)
@@ -219,7 +223,7 @@ def metin_cikar(kaynak: str) -> dict:
                     "baglantilar": h["baglantilar"], "tur": "html", "kaynak": son}
         return {"baslik": Path(son).name or son, "metin": metin, "kodlar": [], "baglantilar": [], "tur": "metin", "kaynak": son}
 
-    yol = Path(kaynak).expanduser().resolve()
+    yol = yol_guvenli(kaynak)
     if not yol.is_file():
         raise FileNotFoundError(f"Dosya bulunamadı: {yol}")
     uz = yol.suffix.lower()

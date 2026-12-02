@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import html
-import json
 import re
 from pathlib import Path
-from typing import Any
+
+from .guvenlik import yol_guvenli
 
 
 def markdown_parcala(md: str) -> list[dict]:
@@ -73,14 +73,21 @@ def belge_olustur(
     yazar: str = "Super Agent",
 ) -> dict:
     """drafts klasörü veya tek md dosyasından PDF üret. İçerik argüman olarak değil dosyadan."""
-    from .docspec import docspec_varsayilan, SAYFA_BOYUTLARI
+    from .docspec import docspec_varsayilan
 
-    kaynak = Path(kaynak)
-    cikti_yolu = Path(cikti_yolu)
+    try:
+        kaynak = yol_guvenli(kaynak)
+        cikti_yolu = yol_guvenli(cikti_yolu, yazma=True)
+    except PermissionError as exc:
+        return {"basarili": False, "hata": str(exc)}
     spec = docspec or docspec_varsayilan()
     md_parts = []
     if kaynak.is_dir():
         for f in sorted(kaynak.glob("*.md")):
+            try:
+                f = yol_guvenli(f)
+            except PermissionError as exc:
+                return {"basarili": False, "hata": str(exc)}
             md_parts.append(f.read_text(encoding="utf-8", errors="replace"))
     elif kaynak.is_file():
         md_parts.append(kaynak.read_text(encoding="utf-8", errors="replace"))
@@ -95,7 +102,7 @@ def belge_olustur(
         from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
         from reportlab.lib.units import mm
         from reportlab.platypus import (
-            SimpleDocTemplate, Paragraph, Spacer, Preformatted, PageBreak, ListFlowable, ListItem,
+            SimpleDocTemplate, Paragraph, Spacer, Preformatted, PageBreak,
         )
         from reportlab.pdfbase import pdfmetrics
         from reportlab.pdfbase.ttfonts import TTFont

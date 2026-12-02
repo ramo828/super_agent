@@ -1,8 +1,8 @@
 """Selenium ile tarayıcı gezintisi + form doldurma. selenium kurulu değilse anlaşılır hata döner."""
 import json
 import time
-from pathlib import Path
 
+from ..guvenlik import yol_guvenli
 from ..learner import dokuman_ogren
 from ..registry import arac
 
@@ -193,10 +193,11 @@ def tarayici_baglantilar(adet: int = 30) -> str:
 @arac("Tarayıcı sayfasının ekran görüntüsünü PNG olarak kaydeder.", grup="tarayici", anahtar=ANAHTAR, parametreler={"yol": "Kaydedilecek dosya"})
 def tarayici_ekran_goruntusu(yol: str = "ekran.png") -> str:
     try:
+        yol = yol_guvenli(yol, yazma=True)
         d = _surucu()
-        Path(yol).expanduser().parent.mkdir(parents=True, exist_ok=True)
-        d.save_screenshot(str(Path(yol).expanduser()))
-        return json.dumps({"basarili": True, "dosya": str(Path(yol).expanduser().resolve())}, ensure_ascii=False)
+        yol.parent.mkdir(parents=True, exist_ok=True)
+        d.save_screenshot(str(yol))
+        return json.dumps({"basarili": True, "dosya": str(yol)}, ensure_ascii=False)
     except Exception as e:
         return _hata(str(e))
 

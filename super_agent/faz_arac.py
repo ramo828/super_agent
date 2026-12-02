@@ -24,6 +24,7 @@ FAZ_ARAC: dict[str, set[str]] = {
         "surec_girdi_gonder", "http_istek_stdlib", "dosya_oku",
         "hatirlatici_ekle", "hatirlatici_listele", "hatirlatici_sil",
     },
+    "hesaplama": {"matematik_hesapla", "farkli_renk_olasiligi"},
 }
 
 

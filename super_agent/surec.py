@@ -23,7 +23,6 @@ from . import config
 _SURECLER: dict[str, dict] = {}
 _KILIT = threading.Lock()
 _LOG_DIR = Path("sessions") / "surec_loglari"
-_LOG_DIR.mkdir(parents=True, exist_ok=True)
 _KAYIT_DOSYASI = Path("sessions") / "surec_kayitlari.json"
 
 _MAX_SUREC = int(os.getenv("SUPER_AGENT_MAX_SUREC", "8"))
@@ -108,6 +107,26 @@ def _pid_canli(pid: int) -> bool:
         return Path(f"/proc/{pid}").exists()
 
 
+def _process_start_token(pid: int) -> str | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        fields = stat[stat.rfind(")") + 2:].split()
+        return fields[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _kayitli_surec_ayni_mi(record: dict) -> bool:
+    pid = int(record.get("pid") or 0)
+    expected = record.get("process_start_token")
+    if not pid or not expected or _process_start_token(pid) != expected:
+        return False
+    try:
+        return os.getpgid(pid) == pid
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
 def _kayit_yaz() -> None:
     """Bellekteki süreçleri (proc nesnesi hariç) diske yaz."""
     with _KILIT:
@@ -120,6 +139,7 @@ def _kayit_yaz() -> None:
                 "cwd": k["cwd"],
                 "log": k["log"],
                 "baslangic": k["baslangic"],
+                "process_start_token": k.get("process_start_token"),
                 "port": k.get("port"),
                 "etkilesimli": bool(k.get("etkilesimli")),
             })
@@ -143,7 +163,7 @@ def onceki_oturum_sureclerini_yukle() -> list[dict]:
     canlilar, oluler = [], []
     for k in veri:
         pid = k.get("pid")
-        if pid and _pid_canli(int(pid)):
+        if pid and _kayitli_surec_ayni_mi(k):
             canlilar.append(k)
             # Belleğe geri yükle (proc yok; log/durum okunabilir, durdur killpg ile)
             sid = k.get("id") or uuid.uuid4().hex[:12]
@@ -156,6 +176,7 @@ def onceki_oturum_sureclerini_yukle() -> list[dict]:
                         "cwd": k.get("cwd", ""),
                         "log": k.get("log", ""),
                         "baslangic": k.get("baslangic") or time.time(),
+                        "process_start_token": k.get("process_start_token"),
                         "proc": None,  # yabancı süreç
                         "log_f": None,
                         "port": k.get("port"),
@@ -221,20 +242,16 @@ def surec_baslat(
 
     sid = uuid.uuid4().hex[:12]
     log_yolu = _LOG_DIR / f"{sid}.log"
-    env = os.environ.copy()
-    env.update({
-        "DEBIAN_FRONTEND": "noninteractive",
-        "GIT_TERMINAL_PROMPT": "0",
-        "PAGER": "cat",
-        "TERM": "dumb",
-        "PYTHONUNBUFFERED": "1",
-    })
 
     stdin_hedef = subprocess.PIPE if etkilesimli else subprocess.DEVNULL
     try:
+        from .sandbox import apply_resource_limits, sandbox_command
+
+        log_yolu.parent.mkdir(parents=True, exist_ok=True)
+        sandboxed, env = sandbox_command(["/bin/bash", "-o", "pipefail", "-c", komut], cwd_path)
         log_f = open(log_yolu, "w", encoding="utf-8", buffering=1)
         proc = subprocess.Popen(
-            ["/bin/bash", "-o", "pipefail", "-c", komut],
+            sandboxed,
             stdin=stdin_hedef,
             stdout=log_f,
             stderr=subprocess.STDOUT,
@@ -242,6 +259,7 @@ def surec_baslat(
             env=env,
             start_new_session=True,
             text=True if etkilesimli else False,
+            preexec_fn=apply_resource_limits,
         )
     except Exception as e:
         return _json({"hata": str(e)})
@@ -253,6 +271,7 @@ def surec_baslat(
         "cwd": str(cwd_path),
         "log": str(log_yolu),
         "baslangic": time.time(),
+        "process_start_token": _process_start_token(proc.pid),
         "proc": proc,
         "log_f": log_f,
         "port": int(hazir_port) if hazir_port else None,
@@ -366,7 +385,7 @@ def surec_log(surec_id: str, son_n: int = 80) -> str:
     if k.get("proc") is not None:
         calisiyor = k["proc"].poll() is None
     else:
-        calisiyor = _pid_canli(k.get("pid") or 0)
+        calisiyor = _kayitli_surec_ayni_mi(k)
     return _json({
         "surec_id": surec_id,
         "log": _log_oku(Path(k["log"]), int(son_n or 80)),
@@ -390,7 +409,7 @@ def surec_durum(surec_id: str = "") -> str:
             rc = k["proc"].poll()
             calisiyor = rc is None
         else:
-            calisiyor = _pid_canli(k.get("pid") or 0)
+            calisiyor = _kayitli_surec_ayni_mi(k)
             rc = None if calisiyor else -1
         sonuc.append({
             "surec_id": k["id"],
@@ -414,6 +433,13 @@ def surec_durdur(surec_id: str) -> str:
         return _json({"hata": f"süreç bulunamadı: {surec_id}"})
     proc = k.get("proc")
     pid = k["pid"]
+    if proc is None and not _kayitli_surec_ayni_mi(k):
+        _kayit_yaz()
+        return _json({
+            "hata": "Kayıtlı PID artık aynı süreç değil veya kimliği doğrulanamadı; hiçbir süreç durdurulmadı.",
+            "surec_id": surec_id,
+            "durduruldu": False,
+        })
     try:
         os.killpg(pid, signal.SIGTERM)
     except ProcessLookupError:

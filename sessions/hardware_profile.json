@@ -1,0 +1,17 @@
+{
+  "captured_at": "2026-12-02T15:11:49+00:00",
+  "os_name": "Linux",
+  "os_release": "7.0.0-44-generic",
+  "architecture": "x86_64",
+  "cpu_count": 16,
+  "ram_total_gb": 14.38,
+  "gpu_name": "NVIDIA GeForce RTX 3050 Laptop GPU",
+  "vram_total_gb": 4.0,
+  "available_runtimes": [
+    "python3",
+    "perl",
+    "bash",
+    "node",
+    "cargo"
+  ]
+}

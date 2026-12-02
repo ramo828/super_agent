@@ -2,6 +2,7 @@
 import json
 
 from .. import knowledge as kb
+from .. import learner
 from ..registry import arac
 
 
@@ -17,6 +18,8 @@ def hatirla(sorgu: str, adet: int = 5, tur: str = "") -> str:
 @arac("Önemli bir bilgiyi kalıcı hafızaya kaydeder.", grup="hafiza",
       parametreler={"bilgi": "Kaydedilecek bilgi", "baslik": "Kısa başlık", "etiketler": "Boşlukla ayrılmış etiketler"})
 def ogren(bilgi: str, baslik: str = "", etiketler: str = "") -> str:
+    if not learner._aktif():
+        return json.dumps({"hata": "Kalıcı öğrenme SUPER_AGENT_NO_LEARN veya yapılandırma ile kapalı."}, ensure_ascii=False)
     nid = kb.ekle("bilgi", bilgi, title=baslik, source="agent", tags=etiketler, importance=1.0)
     return json.dumps({"basarili": nid is not None, "not_id": nid}, ensure_ascii=False)
 

@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+from ..guvenlik import yol_guvenli
 from ..registry import arac
 
 
@@ -61,7 +62,10 @@ def _magic_guess(data: bytes) -> str:
       anahtar=("binary", "reverse", "elf", "strings", "readelf", "objdump", "hash", "keşif"),
       parametreler={"hedef": "Dosya yolu", "strings_min": "Min string uzunluğu", "disasm": "true ise objdump -d özeti"})
 def re_kesif_ve_parmak_izi(hedef: str, strings_min: int = 6, disasm: bool = False) -> str:
-    yol = Path(hedef).expanduser().resolve()
+    try:
+        yol = yol_guvenli(hedef)
+    except PermissionError as exc:
+        return json.dumps({"hata": str(exc)}, ensure_ascii=False)
     if not yol.is_file():
         return json.dumps({"hata": f"dosya yok: {yol}"}, ensure_ascii=False)
 
@@ -148,7 +152,10 @@ def re_kesif_ve_parmak_izi(hedef: str, strings_min: int = 6, disasm: bool = Fals
       anahtar=("disasm", "objdump", "sembol", "fonksiyon", "reverse"),
       parametreler={"hedef": "Binary yolu", "sembol": "Opsiyonel fonksiyon adı", "max_satir": "Disasm satır sınırı"})
 def re_sembol_ve_disasm(hedef: str, sembol: str = "", max_satir: int = 80) -> str:
-    yol = Path(hedef).expanduser().resolve()
+    try:
+        yol = yol_guvenli(hedef)
+    except PermissionError as exc:
+        return json.dumps({"hata": str(exc)}, ensure_ascii=False)
     if not yol.is_file():
         return json.dumps({"hata": f"yok: {yol}"}, ensure_ascii=False)
     if not _which("objdump"):
@@ -172,7 +179,10 @@ def re_sembol_ve_disasm(hedef: str, sembol: str = "", max_satir: int = 80) -> st
       anahtar=("strace", "ltrace", "gdb", "dinamik", "syscall"),
       parametreler={"hedef": "Çalıştırılabilir", "argumanlar": "Argümanlar", "mod": "strace|ltrace|gdb", "sure": "timeout sn"})
 def re_dinamik_iz(hedef: str, argumanlar: str = "", mod: str = "strace", sure: int = 8) -> str:
-    yol = Path(hedef).expanduser()
+    try:
+        yol = yol_guvenli(hedef)
+    except PermissionError as exc:
+        return json.dumps({"hata": str(exc)}, ensure_ascii=False)
     mod = (mod or "strace").lower()
     args = argumanlar.split() if argumanlar else []
     sure = max(1, min(int(sure or 8), 30))

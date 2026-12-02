@@ -76,10 +76,9 @@ def dugum_calistir_fabrikasi(
     istek: str = "",
 ) -> Callable[[dict], tuple[bool, dict]]:
     from .docspec import dogal_dilden_docspec, sayfa_kelime_butcesi
-    from .arastirma import alt_soru_uret_sezgisel, not_olustur
+    from .arastirma import alt_soru_uret_sezgisel
 
     konu, baslik_kapak = _konu_ve_baslik(brief, istek)
-    meta_konu = konu
     sayfa = int((brief.get("bicim_istegi") or {}).get("sayfa_sayisi") or 10)
     spec = dogal_dilden_docspec(istek or konu, brief.get("bicim_istegi"))
     toplam_kelime = sayfa_kelime_butcesi(

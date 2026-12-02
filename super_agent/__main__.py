@@ -1,3 +1,3 @@
-from .main import main
+from .main import _cli_argv
 
-main()
+_cli_argv()

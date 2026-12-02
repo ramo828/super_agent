@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import os
+import json
+import platform
 import re
 import shutil
 import subprocess
 import time
+import warnings
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 
 import requests
 
@@ -20,6 +24,11 @@ class HardwareSnapshot:
     gpu_name: str | None = None
     vram_total_gb: float | None = None
     vram_free_gb: float | None = None
+    os_name: str | None = None
+    os_release: str | None = None
+    architecture: str | None = None
+    cpu_count: int | None = None
+    available_runtimes: tuple[str, ...] = ()
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -27,6 +36,48 @@ class HardwareSnapshot:
 
 _SNAPSHOT_CACHE: tuple[float, HardwareSnapshot] | None = None
 _MODEL_CACHE: tuple[float, dict[str, float]] | None = None
+
+
+def _saved_profile() -> dict:
+    path = config.HARDWARE_PROFILE_FILE
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as exc:
+        warnings.warn(f"Could not read hardware profile {path}: {exc}", RuntimeWarning)
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _runtime_inventory() -> tuple[str, ...]:
+    return tuple(
+        name for name in ("python3", "ruby", "perl", "bash", "node", "go", "cargo", "php")
+        if shutil.which(name)
+    )
+
+
+def _persist_profile(snapshot: HardwareSnapshot) -> None:
+    path = config.HARDWARE_PROFILE_FILE
+    profile = {
+        "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "os_name": snapshot.os_name,
+        "os_release": snapshot.os_release,
+        "architecture": snapshot.architecture,
+        "cpu_count": snapshot.cpu_count,
+        "ram_total_gb": snapshot.ram_total_gb,
+        "gpu_name": snapshot.gpu_name,
+        "vram_total_gb": snapshot.vram_total_gb,
+        "available_runtimes": list(snapshot.available_runtimes),
+    }
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(temporary, path)
+    except OSError as exc:
+        warnings.warn(f"Could not persist hardware profile {path}: {exc}", RuntimeWarning)
 
 
 def _read_ram() -> tuple[float | None, float | None]:
@@ -77,6 +128,7 @@ def snapshot(refresh: bool = False) -> HardwareSnapshot:
     global _SNAPSHOT_CACHE
     if not refresh and _SNAPSHOT_CACHE and time.monotonic() - _SNAPSHOT_CACHE[0] < 15:
         return _SNAPSHOT_CACHE[1]
+    saved = _saved_profile()
     ram_total, ram_available = _read_ram()
     gpu_name, vram_total, vram_free = _read_nvidia()
     override = os.getenv("SUPER_AGENT_VRAM_GB")
@@ -87,8 +139,20 @@ def snapshot(refresh: bool = False) -> HardwareSnapshot:
             gpu_name = "configured GPU"
         except ValueError:
             pass
-    result = HardwareSnapshot(ram_total, ram_available, gpu_name, vram_total, vram_free)
+    result = HardwareSnapshot(
+        ram_total_gb=ram_total,
+        ram_available_gb=ram_available,
+        gpu_name=gpu_name,
+        vram_total_gb=vram_total,
+        vram_free_gb=vram_free,
+        os_name=platform.system() or saved.get("os_name"),
+        os_release=platform.release() or saved.get("os_release"),
+        architecture=platform.machine() or saved.get("architecture"),
+        cpu_count=os.cpu_count() or saved.get("cpu_count"),
+        available_runtimes=_runtime_inventory(),
+    )
     _SNAPSHOT_CACHE = time.monotonic(), result
+    _persist_profile(result)
     return result
 
 

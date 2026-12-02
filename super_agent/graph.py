@@ -1,10 +1,8 @@
 """Görev grafiği (DAG) 2.12.0."""
 from __future__ import annotations
 
-import json
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable
+from typing import Callable
 
 
 def dugum(

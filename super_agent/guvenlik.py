@@ -246,17 +246,41 @@ def komut_tehlikeli_mi(komut: str, _derinlik: int = 0) -> str | None:
 
 # ---------------------------------------------------------------- yol güvenliği
 _YAZMA_YASAK_ON = ("/etc", "/usr", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys", "/lib", "/lib64", "/var", "/root", "/run")
+_GIZLI_DIZIN_ADLARI = {".ssh", ".aws", ".gnupg", ".azure", ".kube"}
+_GIZLI_DOSYA_ADLARI = {
+    ".bashrc", ".bash_profile", ".zshrc", ".profile", ".netrc", ".npmrc",
+    ".pypirc", ".git-credentials", "credentials", "credentials.json",
+    "secrets", "secrets.json", "secrets.yaml", "secrets.yml",
+    "id_rsa", "id_ed25519", "id_ecdsa",
+}
+_GIZLI_DOSYA_EKLERI = (".pem", ".key", ".p12", ".pfx", ".token")
+
+
+def _gizli_yol_mu(yol: Path) -> bool:
+    ad = yol.name.lower()
+    if (
+        ad in _GIZLI_DOSYA_ADLARI
+        or ad == ".env"
+        or ad.startswith(".env.")
+        or ad.endswith(_GIZLI_DOSYA_EKLERI)
+    ):
+        return True
+    return any(
+        parca.name.lower() in _GIZLI_DIZIN_ADLARI
+        for parca in (yol, *yol.parents)
+    )
 
 
 def yol_coz(yol: str | os.PathLike) -> Path:
     p = Path(str(yol)).expanduser()
     if not p.is_absolute():
-        p = config.PROJECT_ROOT / p
+        kok = Path(os.getenv("SUPER_AGENT_WORKSPACE", str(config.PROJECT_ROOT))).expanduser()
+        p = kok / p
     return p.resolve()
 
 
 def yol_guvenli(yol: str | os.PathLike, yazma: bool = False) -> Path:
-    """Yolu çözer; sistem dizinlerini ve (yazma için) agent'ın kendi dosyalarını engeller. PermissionError fırlatır."""
+    """Yolu çözer; sırları ve workspace dışı yazmaları engeller. PermissionError fırlatır."""
     p = yol_coz(yol)
     s = str(p)
     if s == "/" or s == str(Path.home().resolve()):
@@ -265,12 +289,34 @@ def yol_guvenli(yol: str | os.PathLike, yazma: bool = False) -> Path:
         if (s == on or s.startswith(on + os.sep)) and not s.startswith("/var/tmp") and not s.startswith("/run/user"):
             if yazma or on in ("/etc", "/proc", "/sys", "/dev", "/boot", "/root"):
                 raise PermissionError(f"Güvenlik: sistem yolu engellendi: {p}")
+    home = Path.home().resolve()
+    gizli_dizinler = (
+        home / ".ssh", home / ".aws", home / ".gnupg", home / ".azure", home / ".kube",
+        home / ".config" / "gcloud", home / ".config" / "gh", home / ".local" / "share" / "keyrings",
+        home / ".mozilla" / "firefox", home / ".config" / "google-chrome",
+        home / ".config" / "chromium",
+    )
+    if _gizli_yol_mu(p):
+        raise PermissionError(f"Güvenlik: gizli bilgi dosyasına erişim engellendi: {p}")
+    if any(p == gizli or gizli in p.parents for gizli in gizli_dizinler):
+        raise PermissionError(f"Güvenlik: gizli bilgi dizinine erişim engellendi: {p}")
+    if s.startswith("/proc/") and s.endswith("/environ"):
+        raise PermissionError(f"Güvenlik: süreç ortamı okunamaz: {p}")
+    if yazma:
+        kok = Path(os.getenv("SUPER_AGENT_WORKSPACE", str(config.PROJECT_ROOT))).expanduser().resolve()
+        try:
+            p.relative_to(kok)
+        except ValueError as e:
+            raise PermissionError(f"Güvenlik: yazma yalnızca workspace içinde yapılabilir: {p}") from e
+        korunan_adlar = {".git", "sessions", "runs", "eklentiler", "plugins"}
+        if any(parca in korunan_adlar for parca in p.relative_to(kok).parts):
+            raise PermissionError(f"Güvenlik: korunan workspace dizinine yazılamaz: {p}")
     if yazma and os.getenv("SUPER_AGENT_ALLOW_SELF_EDIT", "0") != "1":
-        for korunan in (config.PROJECT_ROOT / "super_agent", config.PROJECT_ROOT / "sessions"):
+        for korunan in (config.PROJECT_ROOT / "super_agent",):
             try:
                 p.relative_to(korunan.resolve())
             except ValueError:
                 continue
-            raise PermissionError(f"Güvenlik: agent kendi kaynak/hafıza dizinine yazamaz: {p} "
+            raise PermissionError(f"Güvenlik: agent kendi kaynak dizinine yazamaz: {p} "
                                   "(izin için SUPER_AGENT_ALLOW_SELF_EDIT=1)")
     return p

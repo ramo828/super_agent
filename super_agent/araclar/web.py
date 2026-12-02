@@ -3,38 +3,32 @@ import json
 import re
 from urllib.parse import parse_qs, unquote, urlparse
 
-import requests
-
 from .. import config
-from ..belgeler import html_ayristir, indir, _kodla
+from ..belgeler import html_ayristir, metin_cikar
 from ..learner import dokuman_ogren
 from ..registry import arac
+from ..safe_http import request as safe_http_request
 
 
 def _kisalt(m: str, n: int) -> str:
     return m if len(m) <= n else m[:n] + f"\n…[kısaltıldı, toplam {len(m)} karakter]"
 
 
-@arac("Bir web sayfasını okur ve temiz metnini döner (okunan içerik otomatik öğrenilir).", grup="web",
+@arac("Bir web sayfasını okur ve temiz metnini döner. Kalıcı öğrenme yalnızca açıkça istenirse yapılır.", grup="web",
       anahtar=("web", "internet", "site", "sayfa", "url", "haber", "makale", "indir"),
       parametreler={"url": "Tam adres (https://...)", "maks_karakter": "Dönen metnin üst sınırı",
-                    "ogren": "true ise sayfa bilgi tabanına kaydedilir"})
-def web_getir(url: str, maks_karakter: int = 5000, ogren: bool = True) -> str:
+                    "ogren": "true ise sayfa bilgi tabanına kaydedilir; varsayılan false"})
+def web_getir(url: str, maks_karakter: int = 5000, ogren: bool = False) -> str:
     try:
-        veri, ctype, son = indir(url)
+        belge = metin_cikar(url)
     except Exception as e:
         return json.dumps({"hata": f"İndirilemedi: {e}"}, ensure_ascii=False)
-    metin = _kodla(veri)
-    if "json" in (ctype or ""):
-        govde, baslik, kodlar, baglantilar = metin, son, [], []
-    else:
-        h = html_ayristir(metin, son)
-        govde, baslik, kodlar, baglantilar = h["metin"], h["baslik"], h["kodlar"], h["baglantilar"]
+    govde, baslik = belge["metin"], belge["baslik"]
     if ogren:
-        dokuman_ogren(son, govde, baslik, kodlar, tur="dokuman", importance=0.9)
-    return json.dumps({"url": son, "baslik": baslik, "toplam_karakter": len(govde),
+        dokuman_ogren(belge["kaynak"], govde, baslik, belge["kodlar"], tur="dokuman", importance=0.9)
+    return json.dumps({"url": belge["kaynak"], "baslik": baslik, "tur": belge["tur"], "toplam_karakter": len(govde),
                        "icerik": _kisalt(govde, maks_karakter),
-                       "baglanti_ornekleri": [b for b, _ in baglantilar[:15]]}, ensure_ascii=False)
+                       "baglanti_ornekleri": [b for b, _ in belge["baglantilar"][:15]]}, ensure_ascii=False)
 
 
 @arac("İnternette arama yapar (DuckDuckGo) ve başlık/url/özet listesi döner.", grup="web",
@@ -43,24 +37,30 @@ def web_getir(url: str, maks_karakter: int = 5000, ogren: bool = True) -> str:
 def web_ara(sorgu: str, adet: int = 5) -> str:
     headers = {"User-Agent": config.WEB_USER_AGENT}
     try:
-        r = requests.post(
+        r = safe_http_request(
+            "POST",
             "https://html.duckduckgo.com/html/",
             data={"q": sorgu},
             headers=headers,
             timeout=config.WEB_TIMEOUT,
+            max_bytes=config.WEB_MAKS_BAYT,
         )
         r.raise_for_status()
         html = r.text
     except Exception as e:
         # Yedek: lite API benzeri
         try:
-            r = requests.get(
-                "https://api.duckduckgo.com/",
-                params={"q": sorgu, "format": "json", "no_html": 1, "skip_disambig": 1},
+            from urllib.parse import urlencode
+            query = urlencode({"q": sorgu, "format": "json", "no_html": 1, "skip_disambig": 1})
+            r = safe_http_request(
+                "GET",
+                "https://api.duckduckgo.com/?" + query,
                 headers=headers,
                 timeout=config.WEB_TIMEOUT,
+                max_bytes=config.WEB_MAKS_BAYT,
             )
-            data = r.json()
+            r.raise_for_status()
+            data = json.loads(r.text)
             sonuc = []
             if data.get("AbstractText"):
                 sonuc.append({
@@ -130,11 +130,21 @@ def http_istek(url: str, metot: str = "GET", veri: str = "", basliklar: str = ""
     if isinstance(b, dict):
         basl.update({str(k): str(v) for k, v in b.items()})
     govde = _json_ya_da_metin(veri) if veri else None
-    kw = {"json": govde} if isinstance(govde, (dict, list)) else {"data": govde}
     try:
-        r = requests.request(metot, url, headers=basl, timeout=config.WEB_TIMEOUT, **kw)
+        r = safe_http_request(
+            metot,
+            url,
+            headers=basl,
+            json_data=govde if isinstance(govde, (dict, list)) else None,
+            data=None if isinstance(govde, (dict, list)) else govde,
+            timeout=config.WEB_TIMEOUT,
+            max_bytes=config.WEB_MAKS_BAYT,
+            allow_redirects=True,
+        )
     except Exception as e:
         return json.dumps({"hata": str(e)}, ensure_ascii=False)
+    if r.status_code >= 400:
+        return json.dumps({"hata": f"HTTP {r.status_code}", "url": r.url}, ensure_ascii=False)
     metin = r.text
     if "html" in (r.headers.get("Content-Type") or "").lower():
         metin = html_ayristir(metin, r.url)["metin"]

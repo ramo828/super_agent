@@ -27,6 +27,7 @@ _AD_STOP = {
     "named", "called", "ac", "aç", "ekle", "sil", "kullan", "icinde", "içinde", "onun", "bunun", "buna", "bu", "su", "şu",
     "arayuz", "arayüz", "qt", "qml", "python", "rust", "cpp", "c", "go", "node", "merhaba", "selam", "lutfen", "lütfen",
     "benim", "senin", "bana", "sen", "ben", "mesela", "ornek", "örnek", "yazilim", "yazılım", "program", "oyun",
+    "ruby", "perl", "bash", "shell",
     # Faz adlari asla klasor adi olamaz
     "proje_yaz", "duzenle", "arastirma", "test_ve_debug", "dokumantasyon_pdf", "sistem_gorevi", "test", "debug", "pdf",
     # 2.16: ad kelimelerinin kendisi ad olamaz
@@ -114,7 +115,7 @@ def konu_slug_uret(istek: str) -> str:
         t, re.I,
     )
     if m:
-        w, h, konu = m.group(1), m.group(2), (m.group(3) or "").strip()
+        w, konu = m.group(1), (m.group(3) or "").strip()
         if re.search(r"pixel\s*art|piksel\s*art|piksel", t, re.I):
             return f"pixel_art_{w}"
         if konu and konu.lower().translate(_TR) not in {s.translate(_TR) for s in _AD_STOP}:
@@ -122,6 +123,8 @@ def konu_slug_uret(istek: str) -> str:
 
     # bilinen konu kalıpları
     kaliplar = [
+        (r"\bturtle\b.{0,100}\b(?:visual|görsel|gorsel|eff?ekt|effect|çizim|cizim|draw|shape|şekil|sekil)\w*", "turtle_art"),
+        (r"\b(?:visual|görsel|gorsel|eff?ekt|effect|çizim|cizim|draw|shape|şekil|sekil)\w*.{0,100}\bturtle\b", "turtle_art"),
         (r"pixel\s*art|piksel\s*art|piksel\s*karakter", "pixel_art"),
         (r"\btodo\b|yapilacaklar|yapılacaklar", "todo_app"),
         (r"\bchat\s*bot\b|sohbet\s*bot", "chat_bot"),
@@ -172,12 +175,13 @@ def guvenli_proje_adi(istek: str, onerilen: str | None = None) -> str:
 
 _YIGIN_SOZLUGU: list[tuple[str, str]] = [
     (r"(?<![\w])c\+\+|\bcpp\b|\bc\+\+17\b", "c++"), (r"\bqt\s*[56]?\b|\bqt[56]\b", "qt"), (r"\bqml\b|\bqt\s*quick\b", "qml"),
-    (r"\brust\b|\bcargo\b", "rust"), (r"\bpython\b|\bpy\b|\bdjango\b|\bflask\b|\bfastapi\b", "python"),
+    (r"\brust\b|\bcargo\b", "rust"),     (r"\bpython\b|\bpy\b|\bturtle\b|\bdjango\b|\bflask\b|\bfastapi\b", "python"),
     (r"\bgolang\b|\bgo\s+(?:dili|ile|lang)\b", "go"), (r"\bnode(?:\.?js)?\b|\bjavascript\b|\btypescript\b|\breact\b|\bvue\b", "node"),
     (r"\bflutter\b|\bdart\b", "flutter"), (r"\barduino\b|\besp32\b|\bplatformio\b", "arduino"),
     (r"\bjava\b|\bkotlin\b|\bandroid\b", "jvm"), (r"\bc#|\.net\b|\bdotnet\b", "dotnet"),
-    (r"\bphp\b|\blaravel\b", "php"), (r"\bruby\b|\brails\b", "ruby"), (r"\bsqlite\b|\bsql\b", "sql"),
-    (r"\bbash\b|\bshell\b|\bsh\s+betik", "shell"), (r"(?<![\w+#])c\s+dili\b|\bansi\s+c\b", "c"),
+    (r"\bphp\b|\blaravel\b", "php"), (r"\bruby\b|\brails\b", "ruby"),
+    (r"\bperl\b", "perl"), (r"\bbash\b|\bshell\b|\bsh\s+betik", "shell"),
+    (r"\bsqlite\b|\bsql\b", "sql"), (r"(?<![\w+#])c\s+dili\b|\bansi\s+c\b", "c"),
     (r"\bhtml\b|\bcss\b", "web"),
 ]
 
@@ -196,6 +200,12 @@ def _pixel_art_istegi(istek: str) -> bool:
 def yigin_tespit(istek: str) -> list[str]:
     """Istekten yigin cikar. Pixel art/goruntu uretimi -> daima python (Qt/C++ degil)."""
     t = (istek or "").lower()
+    choice = re.search(
+        r"(?im)^\s*kullanıcı tercihi:\s*(?:use\s+)?(python|ruby|perl|bash|shell)\b",
+        t,
+    )
+    if choice:
+        return ["shell" if choice.group(1) in ("bash", "shell") else choice.group(1)]
     # Kullanici acikca baska dil demediyse pixel art = python + pillow
     if _pixel_art_istegi(istek):
         if re.search(r"\b(c\+\+|cpp|qt|qml|rust|cargo|java)\b", t):
@@ -204,9 +214,48 @@ def yigin_tespit(istek: str) -> list[str]:
             return ["python"]
     out = []
     for pat, ad in _YIGIN_SOZLUGU:
+        dil = {"shell": "bash"}.get(ad, ad)
+        if ad in ("python", "ruby", "perl", "shell") and re.search(
+            rf"\b{dil}\s+(?:kullanma|kullanmayin|kullanmayın|yazma|olmasin|olmasın)\b|"
+            rf"\b(?:don't|do\s+not|never)\s+(?:use|write\s+in|code\s+in)\s+{dil}\b",
+            t,
+        ):
+            continue
         if re.search(pat, t) and ad not in out:
             out.append(ad)
     return out
+
+
+def gorev_cakismasi(istek: str) -> str | None:
+    """Return a short clarification question only for explicit contradictory constraints."""
+    text = (istek or "").lower()
+    languages = ("python", "ruby", "perl", "bash")
+    for language in languages:
+        required = re.search(
+            rf"\b(?:use|using|write\s+in|code\s+in|must\s+use)\s+{language}\b|"
+            rf"\b{language}\s+(?:ile\s+(?:yaz|kodla|geliştir|gelistir)|kullan)\b",
+            text,
+        )
+        forbidden = re.search(
+            rf"\b{language}\s+(?:kullanma|kullanmayin|kullanmayın|yazma|olmasin|olmasın)\b|"
+            rf"\b(?:don't|do\s+not|never)\s+(?:use|write\s+in|code\s+in)\s+{language}\b",
+            text,
+        )
+        if required and forbidden:
+            return f"İstekte hem {language} kullanılması hem de kullanılmaması isteniyor. Hangisini tercih ediyorsunuz?"
+
+    requires_web = bool(re.search(
+        r"\b(?:internetten|web(?:\s+üzerinden)?)\s+(?:ara|araştır|arastir|search|research)\b|"
+        r"\binternet\s+(?:zorunlu|gerekli)\b",
+        text,
+    ))
+    forbids_web = bool(re.search(
+        r"\b(?:internetsiz|offline|no\s+internet|no\s+web|internet(?:i)?\s+(?:kullanma|olmasin|olmasın))\b",
+        text,
+    ))
+    if requires_web and forbids_web:
+        return "İstekte internet araştırması hem zorunlu hem de yasaklanmış. İnternet kullanılsın mı?"
+    return None
 
 
 def basit_mesaj_mi(istek: str) -> bool:
@@ -224,6 +273,17 @@ def basit_mesaj_mi(istek: str) -> bool:
 
 
 # ---------------------------------------------------------------- aktif proje
+
+
+def _aktif_proje_devami_mi(istek: str) -> bool:
+    if re.search(r"\b(?:yeni\s+proje|new\s+project|s[iı]f[iı]rdan|from\s+scratch)\b", istek, re.I):
+        return False
+    return bool(re.search(
+        r"\b(?:ekle|eklesin|çiz|çizsin|ciz|cizsin|değiştir|degistir|düzenle|duzenle|"
+        r"güncelle|guncelle|düzelt|duzelt|add|include|draw|modify|change|update|fix|"
+        r"button|feature)\w*\b",
+        istek, re.I,
+    ))
 
 
 def proje_adi_belirle(istek: str, spec: dict | None = None, mevcut_klasorler: list | None = None) -> dict:
@@ -245,6 +305,13 @@ def proje_adi_belirle(istek: str, spec: dict | None = None, mevcut_klasorler: li
         pass
 
     acik = proje_adi_cikar(istek)
+    phases = spec.get("fazlar") or []
+    duzenle = bool(any(f in phases for f in ("duzenle", "test_ve_debug")) and "proje_yaz" not in phases)
+    if not acik and (duzenle or _aktif_proje_devami_mi(istek)):
+        active = aktif_proje_oku()
+        if active.get("ad"):
+            return {"ad": active["ad"], "gerekce": "aktif_proje_devami", "acik": False, "cakisma": False}
+
     gerekce = ""
     if acik and acik.lower() not in _AD_STOP and acik.lower() not in _FAZ_ADLARI:
         ad = acik
@@ -278,8 +345,6 @@ def proje_adi_belirle(istek: str, spec: dict | None = None, mevcut_klasorler: li
     # çakışma
     cakisma = False
     base = ad
-    duzenle = bool(spec.get("fazlar") and any(f in (spec.get("fazlar") or []) for f in ("duzenle", "test_ve_debug"))
-                   and "proje_yaz" not in (spec.get("fazlar") or []))
     if duzenle:
         akt = aktif_proje_oku()
         if akt.get("ad"):
@@ -354,9 +419,10 @@ _SISTEM = (
     '  "ozet": 1 cümlelik görev özeti (Türkçe),\n'
     '  "sohbet": true yalnızca selam/teşekkür gibi iş içermeyen mesajsa, aksi halde false,\n'
     '  "proje_adi": kullanıcı açıkça ad verdiyse AYNEN o (a-z0-9_); vermediyse konudan kısa İngilizce/ASCII slug öner (pixel_art_64, todo_app). ASLA proje_yaz, duzenle, arastirma, test gibi faz adları kullanma. null yalnızca sohbetse,\n'
-    '  "fazlar": sıralı liste; yalnızca şunlardan: arastirma, proje_yaz, duzenle, test_ve_debug, dokumantasyon_pdf, sistem_gorevi.\n      sistem_gorevi: kod/proje YAZMAYAN sistem işleri; izleme, ağ komutları ve yerel hatırlatıcı oluşturma/listeleme/silme.\n'
+    '      "fazlar": sıralı liste; yalnızca şunlardan: arastirma, proje_yaz, duzenle, test_ve_debug, dokumantasyon_pdf, sistem_gorevi, hesaplama.\n      sistem_gorevi: kod/proje YAZMAYAN sistem işleri; izleme, ağ komutları ve yerel hatırlatıcı oluşturma/listeleme/silme.\n'
     "      Doğrudan hatırlatıcı/reminder oluşturma, listeleme veya silme isteğinde sistem_gorevi seç; kod/proje üretme.\n"
     "      Kullanıcının İSTEMEDİĞİ fazı ekleme. 'bilmiyorsan/olursa internetten ara' KOŞULLU izindir: arastirma EKLEME.\n"
+    "      Sayısal işlem, denklem veya olasılık sorusu doğrudan hesaplama fazıdır; araştırma veya otomasyon değildir.\n"
     "      Sıfırdan kod/proje isteniyorsa proje_yaz; mevcut projede değişiklik/düzeltme duzenle; derle/çalıştır/test test_ve_debug;\n"
     "      pdf/kitap/rapor isteniyorsa dokumantasyon_pdf,\n"
     '  "yigin": kullanıcının söylediği dil/çatı listesi (küçük harf, ör. ["c++","qt","qml"]); söylemediyse [],\n'
@@ -376,12 +442,17 @@ def _liste(v, n=8, uz=160) -> list[str]:
 
 def sezgisel_spec(istek: str, aktif: dict | None = None) -> dict:
     fazlar = dinamik_adim_zinciri_cikar(istek)
+    if aktif and aktif.get("ad") and _aktif_proje_devami_mi(istek):
+        fazlar = [f for f in fazlar if f != "proje_yaz"]
+        if "duzenle" not in fazlar:
+            fazlar.insert(0, "duzenle")
     ad = proje_adi_cikar(istek)
     if not ad and aktif and aktif.get("ad") and any(f in fazlar for f in ("duzenle", "test_ve_debug")) and "proje_yaz" not in fazlar:
         ad = aktif["ad"]
     return {
         "ozet": (istek or "").strip()[:160], "sohbet": basit_mesaj_mi(istek), "proje_adi": ad, "fazlar": fazlar,
-        "yigin": yigin_tespit(istek), "ozellikler": [], "kisitlar": [], "internet_arama": internet_modu(istek),
+        "yigin": yigin_tespit(istek) or (aktif.get("yigin") if aktif else []) or [],
+        "ozellikler": [], "kisitlar": [], "internet_arama": internet_modu(istek),
         "yeni_proje": "proje_yaz" in fazlar, "kaynak": "sezgisel",
     }
 
@@ -407,8 +478,8 @@ def _dogrula(llm: dict, taban: dict, istek: str) -> dict:
     # fazlar
     ham = [f for f in (llm.get("fazlar") or []) if isinstance(f, str) and f in FAZLAR]
     ham = list(dict.fromkeys(ham))
-    pahali = {"dokumantasyon_pdf", "arastirma", "test_ve_debug", "sistem_gorevi"}
-    fazlar = [f for f in ham if f not in pahali or f in taban["fazlar"]]
+    korumali = {"dokumantasyon_pdf", "arastirma", "test_ve_debug", "sistem_gorevi", "hesaplama"}
+    fazlar = [f for f in ham if f not in korumali or f in taban["fazlar"]]
     if fazlar:
         # sezgisel taban pahalı bir fazı kanıtlıyorsa ama LLM atladıysa ekleme (LLM niyeti daha iyi bilir),
         # yalnızca açık PDF/araştırma isteklerini düşürme: bunlar taban'da varsa geri ekle
@@ -416,7 +487,7 @@ def _dogrula(llm: dict, taban: dict, istek: str) -> dict:
             if (
                 f in ("dokumantasyon_pdf", "test_ve_debug")
                 or f == "arastirma" and taban["internet_arama"] == "zorunlu"
-                or f == "proje_yaz"
+                or f in ("proje_yaz", "hesaplama")
             ) and f not in fazlar:
                 fazlar.append(f)
         spec["fazlar"] = fazlar

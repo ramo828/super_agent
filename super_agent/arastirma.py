@@ -1,10 +1,8 @@
 """Araştırma hattı: alt soru üretimi, not şeması (2.12.0)."""
 from __future__ import annotations
 
-import json
 import re
 from datetime import datetime, timezone
-from typing import Any
 
 
 def alt_soru_uret_sezgisel(konu: str, hedef_bolumler: list[str] | None = None, adet: int = 12) -> list[dict]:

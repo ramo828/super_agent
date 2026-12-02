@@ -153,11 +153,41 @@ def _arac() -> dict:
     return {"skor": round(100 * (0.4 * secim + 0.6 * (1 if cagri else 0)), 1), "arac_secimi": secim, "dogru_arac_cagrisi": cagri}
 
 
+def _sezgisel() -> dict:
+    """Real heuristic/algorithm checks; the old regex-only intent parser is no longer used as scoring."""
+    from .algo.oracle import brute_force_lis, lis_upper_bound
+    from .algo.formalize import formalize_problem
+    from .algo.algo_atolyesi import algorithmic_triyaj
+
+    rng = random.Random(2106)
+    lis_cases = 0
+    lis_total = 40
+    for _ in range(lis_total):
+        values = [rng.randint(-5, 9) for _ in range(rng.randint(0, 9))]
+        lis_cases += lis_upper_bound(values) == brute_force_lis(values)
+    triage = algorithmic_triyaj("N <= 200000 için en küçük maliyeti bul")
+    formal = formalize_problem("N <= 200000 için en kısa yolu bul")
+    cases_ok = (
+        lis_cases == lis_total,
+        triage["algoritmik"],
+        formal["kenar_durumlar"] and formal["hedef_karmasiklik"],
+    )
+    passed = sum(bool(case) for case in cases_ok)
+    return {"skor": round(100 * passed / len(cases_ok), 1), "lis_oracle": lis_cases,
+            "lis_toplam": lis_total, "dogru": passed, "toplam": len(cases_ok)}
+
+
 def _plan() -> dict:
     from .planner import plan_olustur
-    plan = plan_olustur("Komut satırında çalışan basit bir hesap makinesi uygulaması yaz ve test et")
-    gecerli = isinstance(plan, list) and len(plan) >= 3 and all(isinstance(a, dict) and a.get("aciklama") for a in plan)
-    return {"skor": 100.0 if gecerli else 0.0, "adim": len(plan) if isinstance(plan, list) else 0}
+    plan = plan_olustur("JSON kalıcı depolu çok dosyalı CRUD CLI yaz, eksik girdiyi reddet ve testleri ayrı dosyada çalıştır")
+    aciklamalar = [str(a.get("aciklama", "")) for a in plan] if isinstance(plan, list) else []
+    tests = any(re.search(r"\b(test|pytest|unittest)\b", text, re.I) for text in aciklamalar)
+    implementations = any(re.search(r"\b(dosya_yaz|metin_degistir)\b", text, re.I) for text in aciklamalar)
+    validation = any(re.search(r"\b(çalıştır|calistir|run|kontrol|doğrula|dogrula)\b", text, re.I) for text in aciklamalar)
+    edge = any(re.search(r"boş|eksik|hata|geçersiz|girdi", text, re.I) for text in aciklamalar)
+    kapsama = sum((tests, implementations, validation, edge)) / 4
+    return {"skor": round(100 * kapsama, 1), "adim": len(aciklamalar),
+            "test": tests, "uygulama": implementations, "dogrulama": validation, "kenar_durum": edge}
 
 
 def _talimat() -> dict:
@@ -197,6 +227,9 @@ def calistir(mod: str = "hizli", llm: bool = True) -> dict:
     sonuc: dict = {"zaman": datetime.now().isoformat(timespec="seconds"), "mod": mod, "model": config.EXECUTOR_MODEL}
     sonuc["hafiza"] = hafiza_testi(300 if tam else 150)
     sonuc["birikim"] = birikim_olc()
+    sonuc["sezgisel"] = _sezgisel()
+    sonuc["tool_generation"] = None
+    sonuc["hedef_ortalama"] = None
     sonuc["zeka"] = sonuc["ogrenme"] = None
     if llm and llm_erisilebilir():
         testler = {"mantik": _mantik, "kod": lambda: _kod(tam), "arac": _arac, "talimat": _talimat}
@@ -211,6 +244,8 @@ def calistir(mod: str = "hizli", llm: bool = True) -> dict:
                 detay[ad] = {"skor": 0.0, "hata": str(e)[:150]}
             detay[ad]["sure_sn"] = round(time.time() - ts, 1)
         sonuc["zeka"] = {"skor": round(sum(v["skor"] for v in detay.values()) / len(detay), 1), "detay": detay}
+        sonuc["tool_generation"] = round((detay["kod"]["skor"] + detay["arac"]["skor"]) / 2, 1)
+        sonuc["hedef_ortalama"] = round((sonuc["tool_generation"] + sonuc["sezgisel"]["skor"]) / 2, 1)
         try:
             sonuc["ogrenme"] = ogrenme_kazanci_testi(5 if tam else 3)
         except Exception as e:
@@ -264,6 +299,17 @@ def rapor(s: dict) -> str:
             satir.append(f"Öğrenme       : {o['skor']}{delta('ogrenme', o['skor'])}  (hafızasız %{o['hafizasiz_dogruluk']*100:.0f} → hafızalı %{o['hafizali_dogruluk']*100:.0f}, kazanç {o['ogrenme_kazanci']:+.2f})")
     else:
         satir.append(s.get("not", ""))
+    satir.append(
+        f"Sezgisel yönlendirme: {s['sezgisel']['skor']}/100 "
+        f"({s['sezgisel']['dogru']}/{s['sezgisel']['toplam']} sabit test)"
+    )
+    if s.get("tool_generation") is not None:
+        satir.append(
+            f"Kod+araç üretimi: {s['tool_generation']}/100 "
+            f"(model kodu ve araç seçimi); hedef ortalaması: {s['hedef_ortalama']}/100"
+        )
+    else:
+        satir.append("Kod+araç üretimi: LLM erişimi olmadığı için ölçülmedi.")
     return "\n".join(satir)
 
 

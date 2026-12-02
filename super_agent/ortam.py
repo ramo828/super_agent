@@ -124,7 +124,8 @@ def kurulum_onerisi(eksik: str, yonetici: str | None = None) -> str:
 def ortam_ozeti() -> str:
     """Prompt'lara eklenecek kısa ortam özeti: hangi derleyici/araç/Qt sürümü kurulu."""
     var, yok = [], []
-    for a in ("python3", "g++", "gcc", "cmake", "make", "ninja", "cargo", "go", "node", "npm", "qmake6", "qmake", "qmllint"):
+    for a in ("python3", "ruby", "perl", "bash", "g++", "gcc", "cmake", "make", "ninja",
+              "cargo", "go", "node", "npm", "qmake6", "qmake", "qmllint"):
         (var if arac_bul(a) else yok).append(a)
     qt = qt_durum()
     qt_ozet = []
@@ -137,6 +138,16 @@ def ortam_ozeti() -> str:
         satir.append("NOT: Yalnızca Qt5 kurulu → CMake'te find_package(Qt5 ...) ve QtQuick 2.15 kullan.")
     elif qt["qt6"] and not qt["qt5"]:
         satir.append("NOT: Yalnızca Qt6 kurulu → find_package(Qt6 ...) ve QtQuick (sürümsüz import) kullan.")
+    from .hardware import snapshot
+    device = snapshot()
+    ram = f"{device.ram_available_gb:.1f}/{device.ram_total_gb:.1f} GB" if device.ram_available_gb is not None and device.ram_total_gb is not None else "bilinmiyor"
+    vram = f"{device.vram_free_gb:.1f}/{device.vram_total_gb:.1f} GB" if device.vram_free_gb is not None and device.vram_total_gb is not None else "bilinmiyor"
+    satir.append(
+        f"Cihaz: OS={device.os_name or 'bilinmiyor'} {device.os_release or ''}; "
+        f"mimari={device.architecture or 'bilinmiyor'}; mantıksal CPU={device.cpu_count or 'bilinmiyor'}; "
+        f"RAM boş/toplam={ram}; GPU={device.gpu_name or 'algılanmadı'}; VRAM boş/toplam={vram}."
+    )
+    satir.append("Yerel çalışma zamanları: " + (", ".join(device.available_runtimes) or "algılanmadı"))
     return "\n".join(satir)
 
 

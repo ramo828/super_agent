@@ -15,6 +15,7 @@ Tür (kind) değerleri:
 Bu modüldeki fonksiyonlar hata fırlatmamaya çalışır; hafıza sorunu agent'ı durdurmamalı.
 """
 import hashlib
+import logging
 import math
 import re
 import sqlite3
@@ -25,6 +26,7 @@ from pathlib import Path
 from . import config
 
 DB_YOLU: Path = config.KNOWLEDGE_DB   # benchmark geçici DB için değiştirebilir
+_LOGGER = logging.getLogger(__name__)
 
 TUR_AGIRLIK = {
     "tercih": 1.6, "bilgi": 1.5, "ders": 1.4, "yontem": 1.3, "kod_ornegi": 1.25,
@@ -113,8 +115,11 @@ def ekle(kind: str, content: str, title: str = "", source: str = "", tags: str =
     try:
         with _baglan() as con:
             h = _hash(kind, content)
-            var = con.execute("SELECT id, importance FROM notes WHERE hash=?", (h,)).fetchone()
+            var = con.execute("SELECT id, importance, content FROM notes WHERE hash=?", (h,)).fetchone()
             if var:
+                if " ".join(var["content"].split()) != " ".join(content.split()):
+                    _LOGGER.error("Knowledge hash collision detected; note was not stored.")
+                    return None
                 con.execute("UPDATE notes SET importance=?, last_used=? WHERE id=?",
                             (max(var["importance"], importance), _simdi(), var["id"]))
                 return var["id"]
@@ -139,6 +144,7 @@ def ekle(kind: str, content: str, title: str = "", source: str = "", tags: str =
                             (nid, title, content, tags, source))
             return nid
     except Exception:
+        _LOGGER.exception("Knowledge note insert failed.")
         return None
 
 
@@ -194,6 +200,7 @@ def ara(sorgu: str, k: int = 5, kinds: list[str] | tuple[str, ...] | None = None
                 d.pop("skor", None)
             return secilen
     except Exception:
+        _LOGGER.exception("Knowledge search failed.")
         return []
 
 
@@ -247,6 +254,7 @@ def olcum_ekle(kategori: str, ad: str, deger: float = 0.0, basarili: bool = True
             con.execute("INSERT INTO olcumler(kategori,ad,deger,basarili,zaman) VALUES(?,?,?,?,?)",
                         (kategori, ad, float(deger), 1 if basarili else 0, _simdi()))
     except Exception:
+        _LOGGER.exception("Knowledge metric insert failed.")
         pass
 
 
@@ -257,6 +265,7 @@ def olcum_ozeti(kategori: str, son: int = 40) -> dict:
             r = con.execute("SELECT basarili, deger FROM olcumler WHERE kategori=? ORDER BY id DESC LIMIT ?",
                             (kategori, son * 2)).fetchall()
     except Exception:
+        _LOGGER.exception("Knowledge metric summary failed.")
         r = []
     yeni, eski = r[:son], r[son:]
     oran = lambda x: (sum(i["basarili"] for i in x) / len(x)) if x else None
@@ -271,6 +280,7 @@ def arac_istatistik() -> list[dict]:
                 """SELECT ad, COUNT(*) AS cagri, SUM(basarili) AS basarili, ROUND(AVG(deger),2) AS ort_sure_sn
                    FROM olcumler WHERE kategori='arac' GROUP BY ad ORDER BY cagri DESC""")]
     except Exception:
+        _LOGGER.exception("Knowledge tool statistics query failed.")
         return []
 
 
@@ -285,6 +295,7 @@ def istatistik() -> dict:
         return {"toplam_not": toplam, "turler": turler, "farkli_kaynak": kaynak,
                 "kullanilan_not": kullanilan, "icerik_karakter": boyut, "fts5": _FTS_VAR.get(str(DB_YOLU), False)}
     except Exception:
+        _LOGGER.exception("Knowledge statistics query failed.")
         return {"toplam_not": 0, "turler": {}, "farkli_kaynak": 0, "kullanilan_not": 0, "icerik_karakter": 0, "fts5": False}
 
 
@@ -298,24 +309,52 @@ def kaynagi_sil(kaynak: str) -> int:
                     con.execute("DELETE FROM notes_fts WHERE rowid=?", (i,))
             return len(ids)
     except Exception:
+        _LOGGER.exception("Knowledge source deletion failed.")
         return 0
 
 
-def bakim(maks_olay: int = config.MAX_OLAY_KAYDI) -> int:
-    """En eski, hiç kullanılmamış olay notlarını budar (öğrenilmiş bilgiler silinmez)."""
+def bakim(
+    maks_olay: int = config.MAX_OLAY_KAYDI,
+    maks_dokuman: int = 10_000,
+    maks_dokuman_karakter: int = 20_000_000,
+) -> int:
+    """Olay ve harici doküman yığınlarını sınırlı tutar; tercihler/bilgiler korunur."""
     try:
         with _baglan() as con:
+            silinen = 0
             fazla = con.execute("SELECT COUNT(*) c FROM notes WHERE kind='olay'").fetchone()["c"] - maks_olay
-            if fazla <= 0:
-                return 0
             ids = [r["id"] for r in con.execute(
-                "SELECT id FROM notes WHERE kind='olay' ORDER BY use_count ASC, id ASC LIMIT ?", (fazla,))]
+                "SELECT id FROM notes WHERE kind='olay' ORDER BY use_count ASC, id ASC LIMIT ?", (max(0, fazla),))]
             for i in ids:
                 con.execute("DELETE FROM notes WHERE id=?", (i,))
                 if _fts(con):
                     con.execute("DELETE FROM notes_fts WHERE rowid=?", (i,))
-            return len(ids)
+            silinen += len(ids)
+
+            turler = ("dokuman", "kod_ornegi")
+            toplam = con.execute(
+                "SELECT COUNT(*) FROM notes WHERE kind IN (?, ?)", turler,
+            ).fetchone()[0]
+            karakter = con.execute(
+                "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM notes WHERE kind IN (?, ?)", turler,
+            ).fetchone()[0]
+            while toplam > maks_dokuman or karakter > maks_dokuman_karakter:
+                eski = con.execute(
+                    """SELECT id, LENGTH(content) AS karakter FROM notes
+                       WHERE kind IN (?, ?) ORDER BY use_count ASC, importance ASC, id ASC LIMIT 1""",
+                    turler,
+                ).fetchone()
+                if not eski:
+                    break
+                con.execute("DELETE FROM notes WHERE id=?", (eski["id"],))
+                if _fts(con):
+                    con.execute("DELETE FROM notes_fts WHERE rowid=?", (eski["id"],))
+                toplam -= 1
+                karakter -= eski["karakter"]
+                silinen += 1
+            return silinen
     except Exception:
+        _LOGGER.exception("Knowledge maintenance failed.")
         return 0
 
 
@@ -332,4 +371,5 @@ def tur_sil(turler: list[str]) -> int:
                     con.execute("DELETE FROM notes_fts WHERE rowid=?", (i,))
             return len(ids)
     except Exception:
+        _LOGGER.exception("Knowledge type deletion failed.")
         return 0

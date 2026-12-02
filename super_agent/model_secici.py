@@ -87,7 +87,9 @@ def _eskalasyon_aktif() -> bool:
     return any(_agir_model_yuklenebilir(ad) for ad in _AGIR)
 
 
-ESKALASYON_IZIN = _eskalasyon_aktif()
+def eskalasyon_izin_var_mi() -> bool:
+    """Resolve model availability on demand so importing this module has no network or disk effects."""
+    return _eskalasyon_aktif()
 
 
 def varsayilan_plan_model() -> str:

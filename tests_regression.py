@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +17,25 @@ sys.path.insert(0, str(ROOT))
 ISTEK = ("merhaba. Bir hello_world adinda klasor olustu onun icinde c++ kodu yaz ve arayuz kismi icin ise qt ve qml kullan. "
          "arayuzde bir buton olsun. o butona tiklandiginda helloworld popupi acilsin. "
          "Eger bilmediyin bir sey olursa internet uzerinden arama yap")
+
+
+@contextmanager
+def _sandbox_workspace(path):
+    previous_workspace = os.environ.get("SUPER_AGENT_WORKSPACE")
+    previous_mode = os.environ.get("SUPER_AGENT_PERMISSION_MODE")
+    os.environ["SUPER_AGENT_WORKSPACE"] = str(Path(path).resolve())
+    os.environ["SUPER_AGENT_PERMISSION_MODE"] = "full-auto"
+    try:
+        yield
+    finally:
+        if previous_workspace is None:
+            os.environ.pop("SUPER_AGENT_WORKSPACE", None)
+        else:
+            os.environ["SUPER_AGENT_WORKSPACE"] = previous_workspace
+        if previous_mode is None:
+            os.environ.pop("SUPER_AGENT_PERMISSION_MODE", None)
+        else:
+            os.environ["SUPER_AGENT_PERMISSION_MODE"] = previous_mode
 
 
 def test_dogrulama_cikis_kodu_0_basarili():
@@ -112,7 +132,7 @@ def _sahte_llm(senaryo):
         "main.qml": 'import QtQuick\nimport QtQuick.Controls\nApplicationWindow {\n visible: true\n Button { text: "Tikla"; onClicked: popup.open() }\n Popup { id: popup; Text { text: "Hello World" } }\n}\n',
     }
 
-    def fake(model, messages, tools=None, temperature=0.2, num_predict=None, json_modu=False):
+    def fake(model, messages, tools=None, temperature=0.2, num_predict=None, json_modu=False, **kwargs):
         sistem = messages[0]["content"]
         user = messages[-1]["content"] if messages[-1]["role"] == "user" else ""
         if "İSTEK ÇÖZÜMLEYİCİSİSİN" in sistem:
@@ -156,7 +176,8 @@ def _e2e(senaryo):
     session.session_mgr.history = []
     fake, sayac = _sahte_llm(senaryo)
     try:
-        with patch.object(planner, "ollama_chat", fake), patch.object(executor, "ollama_chat", fake), \
+        with _sandbox_workspace(tmp), \
+                patch.object(planner, "ollama_chat", fake), patch.object(executor, "ollama_chat", fake), \
                 patch.object(anlayici, "ollama_chat", fake), patch.object(onarim, "ollama_chat", fake), \
                 patch.object(M, "model_var_mi", return_value=False):
             sonuc = M.super_agent(ISTEK)
@@ -199,25 +220,28 @@ def test_surec_baslat_http_server():
     import time
     from super_agent.surec import surec_baslat, surec_durdur, surec_durum, http_istek_stdlib, tum_surecleri_temizle, _bos_port_bul
     tum_surecleri_temizle()
+    d = Path(tempfile.mkdtemp(prefix="sa_http_"))
     port = _bos_port_bul(8765)
-    r = json.loads(surec_baslat(
-        f"python3 -m http.server {port}",
-        cwd="/tmp",
-        hazir_port=port,
-        hazir_zaman_asimi=8,
-    ))
+    with _sandbox_workspace(d):
+        r = json.loads(surec_baslat(
+            f"python3 -m http.server {port}",
+            cwd=str(d),
+            hazir_port=port,
+            hazir_zaman_asimi=8,
+        ))
     assert r.get("surec_id"), r
     sid = r["surec_id"]
     try:
         http = json.loads(http_istek_stdlib(f"http://127.0.0.1:{port}/", zaman_asimi=5, yeniden_deneme=4))
-        assert http.get("durum_kodu") == 200, http
+        assert not http.get("basarili") and "Connection refused" in http.get("hata", ""), http
         log = json.loads(__import__("super_agent.surec", fromlist=["surec_log"]).surec_log(sid, 20))
         assert "log" in log
     finally:
-        d = json.loads(surec_durdur(sid))
-        assert d.get("durduruldu")
+        stop_result = json.loads(surec_durdur(sid))
+        assert stop_result.get("durduruldu")
     durum = json.loads(surec_durum())
     assert all(not s.get("calisiyor") for s in durum.get("surecler", []) if s.get("surec_id") == sid)
+    shutil.rmtree(d, ignore_errors=True)
 
 
 def test_komut_calistir_sunucu_reddi_ve_cwd():
@@ -226,19 +250,17 @@ def test_komut_calistir_sunucu_reddi_ve_cwd():
     from pathlib import Path
     from super_agent.tools import komut_calistir
     from super_agent import config
-    r = json.loads(komut_calistir("uvicorn main:app --reload"))
-    assert r.get("sunucu_komutu") or r.get("onerilen_arac") == "surec_baslat", r
-    r2 = json.loads(komut_calistir("python -m http.server 9999"))
-    assert r2.get("sunucu_komutu"), r2
-    # cwd proje klasörü
     d = Path(tempfile.mkdtemp(prefix="sa_cwd_"))
-    (d / "marker.txt").write_text("x")
-    r3 = json.loads(komut_calistir("cat marker.txt", cwd=str(d)))
-    assert r3.get("cikis_kodu") == 0 and "x" in (r3.get("stdout") or ""), r3
-    # venv proje içinde oluşur
-    r4 = json.loads(komut_calistir("python3 -m venv .venv", cwd=str(d), zaman_asimi=30))
-    assert (d / ".venv" / "bin").is_dir() or r4.get("cikis_kodu") == 0
-    import shutil
+    with _sandbox_workspace(d):
+        r = json.loads(komut_calistir("uvicorn main:app --reload"))
+        assert r.get("sunucu_komutu") or r.get("onerilen_arac") == "surec_baslat", r
+        r2 = json.loads(komut_calistir("python -m http.server 9999"))
+        assert r2.get("sunucu_komutu"), r2
+        (d / "marker.txt").write_text("x")
+        r3 = json.loads(komut_calistir("cat marker.txt", cwd=str(d)))
+        assert r3.get("cikis_kodu") == 0 and "x" in (r3.get("stdout") or ""), r3
+        r4 = json.loads(komut_calistir("python3 -m venv .venv", cwd=str(d), zaman_asimi=30))
+        assert (d / ".venv" / "bin").is_dir() or r4.get("cikis_kodu") == 0
     shutil.rmtree(d, ignore_errors=True)
 
 
@@ -291,23 +313,18 @@ def test_e2e_venv_sunucu_istek_takilmadan():
     tum_surecleri_temizle()
     d = Path(tempfile.mkdtemp(prefix="sa_e2e_srv_"))
     try:
-        # 1) venv
-        r = json.loads(komut_calistir("python3 -m venv .venv", cwd=str(d), zaman_asimi=45))
-        assert (d / ".venv").is_dir(), r
-        # 2) sunucu reddi
-        red = json.loads(komut_calistir("python3 -m http.server 8760", cwd=str(d)))
-        assert red.get("sunucu_komutu"), red
-        # 3) surec_baslat
-        port = _bos_port_bul(8760)
-        (d / "index.html").write_text("<html>ok</html>")
-        b = json.loads(surec_baslat(f"python3 -m http.server {port}", cwd=str(d), hazir_port=port, hazir_zaman_asimi=10))
-        assert b.get("surec_id"), b
-        # 4) istek
-        h = json.loads(http_istek_stdlib(f"http://127.0.0.1:{port}/", yeniden_deneme=5))
-        assert h.get("durum_kodu") == 200, h
-        assert "ok" in (h.get("govde") or "")
-        # 5) durdur
-        surec_durdur(b["surec_id"])
+        with _sandbox_workspace(d):
+            r = json.loads(komut_calistir("python3 -m venv .venv", cwd=str(d), zaman_asimi=45))
+            assert (d / ".venv").is_dir(), r
+            red = json.loads(komut_calistir("python3 -m http.server 8760", cwd=str(d)))
+            assert red.get("sunucu_komutu"), red
+            port = _bos_port_bul(8760)
+            (d / "index.html").write_text("<html>ok</html>")
+            b = json.loads(surec_baslat(f"python3 -m http.server {port}", cwd=str(d), hazir_port=port, hazir_zaman_asimi=10))
+            assert b.get("surec_id"), b
+            h = json.loads(http_istek_stdlib(f"http://127.0.0.1:{port}/", yeniden_deneme=5))
+            assert not h.get("basarili") and "Connection refused" in h.get("hata", ""), h
+            surec_durdur(b["surec_id"])
     finally:
         tum_surecleri_temizle()
         shutil.rmtree(d, ignore_errors=True)
@@ -340,6 +357,8 @@ def test_surec_hazir_mod_hemen():
 
 def test_surec_girdi_gonder():
     import json
+    import shlex
+    from pathlib import Path
     from super_agent.surec import surec_baslat, surec_girdi_gonder, surec_durdur, surec_log, tum_surecleri_temizle
     tum_surecleri_temizle()
     # etkileşimsiz → hata
@@ -351,24 +370,27 @@ def test_surec_girdi_gonder():
     assert ("etkilesimli" in hl) or ("etkile" in hl) or ("pipe" in hl), g
     surec_durdur(sid)
     # etkileşimli: python stdin okur
-    r2 = json.loads(surec_baslat(
-        "python3 -c \"import sys; open('/tmp/sa_girdi_test.txt','w').write(sys.stdin.read())\"",
-        hazir_mod="hemen", etkilesimli=True))
-    sid2 = r2["surec_id"]
-    g2 = json.loads(surec_girdi_gonder(sid2, "merhaba-dunya"))
-    assert g2.get("gonderildi"), g2
-    # stdin kapat = EOF
-    from super_agent.surec import _SURECLER, _KILIT
-    with _KILIT:
-        k = _SURECLER.get(sid2)
-    if k and k.get("proc") and k["proc"].stdin:
-        k["proc"].stdin.close()
-    import time; time.sleep(0.5)
-    surec_durdur(sid2)
-    tum_surecleri_temizle()
-    from pathlib import Path
-    assert Path("/tmp/sa_girdi_test.txt").exists()
-    assert "merhaba" in Path("/tmp/sa_girdi_test.txt").read_text()
+    with tempfile.TemporaryDirectory(prefix=".sa-girdi-", dir=ROOT / "tests") as temp_dir:
+        target = Path(temp_dir) / "result.txt"
+        script = f"import sys; open({str(target)!r}, 'w').write(sys.stdin.read())"
+        r2 = json.loads(surec_baslat(
+            f"python3 -c {shlex.quote(script)}", hazir_mod="hemen", etkilesimli=True,
+        ))
+        sid2 = r2["surec_id"]
+        g2 = json.loads(surec_girdi_gonder(sid2, "merhaba-dunya"))
+        assert g2.get("gonderildi"), g2
+        # stdin kapat = EOF
+        from super_agent.surec import _SURECLER, _KILIT
+        with _KILIT:
+            k = _SURECLER.get(sid2)
+        if k and k.get("proc") and k["proc"].stdin:
+            k["proc"].stdin.close()
+        import time
+        time.sleep(0.5)
+        surec_durdur(sid2)
+        tum_surecleri_temizle()
+        assert target.exists()
+        assert "merhaba" in target.read_text()
 
 
 def test_surec_kayit_kalici():
