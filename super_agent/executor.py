@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import config as cfg, domain_packs
+from . import config as cfg, domain_packs, cli_ui
 from .anlayici import dizin_ozeti
 from .learner import arac_sonucu_ogren, hafiza_baglami
 from .llm import arac_cagrisi_gibi_mi, metinden_tool_yakala, thinking_log, ollama_chat
@@ -708,9 +708,11 @@ def adimi_uygula(
                 tools=secili_araclar,
                 temperature=0.08,
                 timeout_budget=kalan_adim_suresi,
+                thinking_callback=cli_ui.thinking_callback(cagrilacak_model, "adım yürütme"),
             )
         except Exception as e:
             return f"LLM hatası ({cfg.EXECUTOR_MODEL}): {e}", False
+        cli_ui.thinking_panel(msg, cagrilacak_model, "adım yürütme")
         if getattr(cfg, "DEBUG", False):
             print(thinking_log(msg)[:900])
 

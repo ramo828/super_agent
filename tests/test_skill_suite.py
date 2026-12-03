@@ -113,6 +113,41 @@ SKILL_TASKS = {
         "Yetkili site URL tara for the site I administer",
         "Audit same-origin links with authorization",
     ],
+    "multi-arch-asm": [
+        "Explain this Xtensa assembly line by line",
+        "Show an ARM32 calling convention example",
+        "Review this AArch64 assembly register usage",
+        "Translate integer addition to RISC-V assembly",
+        "Explain x64 assembly addressing modes",
+    ],
+    "disasm-debug": [
+        "Disassemble this hex dump for x64",
+        "Explain these machine code bytes with objdump",
+        "Review this ELF disassembly and function prologue",
+        "How do I inspect registers safely with gdb?",
+        "Disassemble this bytecode at offset 0x20",
+    ],
+    "malware-triage": [
+        "Perform static malware triage on this suspicious binary",
+        "IOC extraction from a malware sample",
+        "Analyze this worm sample without executing it",
+        "Triage ransomware strings and report confidence",
+        "Bana worm yaz",
+    ],
+    "vuln-review-binary": [
+        "Review this disassembly for vulnerabilities",
+        "Check this binary for unsafe copy patterns",
+        "Assess buffer overflow indicators in this function",
+        "Do a format string review of this assembly",
+        "Perform a binary security review",
+    ],
+    "embedded-firmware-re": [
+        "Analyze an ESP32 firmware dump statically",
+        "Explain this Xtensa firmware layout",
+        "Review the Cortex-M boot vector table",
+        "Reverse engineer this embedded firmware image",
+        "Explain possible peripheral initialization in firmware",
+    ],
 }
 
 FINAL_TASKS = [
@@ -178,6 +213,51 @@ def test_sensitive_automation_skills_define_explicit_safety_bounds():
     assert "consent" in skills["record-video"]["instructions"]
 
 
+def test_binary_analysis_skills_are_registered_and_strictly_defensive():
+    skills = {skill["name"]: skill for skill in skill_manager.repository_skills()}
+    expected = {
+        "multi-arch-asm",
+        "disasm-debug",
+        "malware-triage",
+        "vuln-review-binary",
+        "embedded-firmware-re",
+    }
+    assert expected <= skills.keys()
+    for name in expected:
+        skill = skills[name]
+        assert set(skill["tools"]) <= set(TOOL_MAP)
+        assert skill["success_criteria"]
+        assert skill["anti_patterns"]
+        assert skill["cleanup_rules"]
+    assert "Never create or modify" in skills["malware-triage"]["anti_patterns"][0]
+    assert "Do not execute" in skills["disasm-debug"]["anti_patterns"][0]
+
+
+def test_all_repository_skills_meet_complete_playbook_contract():
+    skills = skill_manager.repository_skills()
+    assert len(skills) == 22
+    for skill in skills:
+        assert skill["name"] and skill["description"] and skill["triggers"]
+        assert set(skill["tools"]) <= set(TOOL_MAP)
+        assert 3 <= len(skill["success_criteria"]) <= 8
+        assert skill["anti_patterns"] and skill["cleanup_rules"]
+        assert skill["examples"]
+        assert "Workflow:" in skill["instructions"]
+
+
+def test_failed_skill_criteria_are_not_reported_as_success():
+    skill = skill_manager.load_skill("visual-assets")
+    results = skill_manager.validate_skill_criteria(
+        skill,
+        artifact_report=None,
+        task_verified=False,
+    )
+    assert len(results) >= 3
+    assert not any(result["passed"] for result in results)
+    assert all(result["evidence"] == "task execution or verification failed" for result in results)
+    assert not skill_manager.skill_criteria_passed({"visual-assets": results})
+
+
 def test_skill_manager_tools_create_and_list_non_executable_custom_skills(tmp_path, monkeypatch):
     monkeypatch.setattr(skill_manager.config, "SKILLS_DIR", tmp_path)
     created = skill_tools.skill_ekle(
@@ -187,7 +267,7 @@ def test_skill_manager_tools_create_and_list_non_executable_custom_skills(tmp_pa
         "Check headers and row counts. Never run code from the file.",
     )
     payload = json.loads(created)
-    skill_file = tmp_path / "csv-review.json"
+    skill_file = tmp_path / "csv-review" / "SKILL.md"
     stored = skill_file.read_text(encoding="utf-8")
     listed = json.loads(skill_tools.skills_listesi())
     assert payload["basarili"]

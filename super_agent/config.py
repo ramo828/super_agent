@@ -2,7 +2,7 @@ from pathlib import Path
 import os
 
 # Merkezi sürüm — her düzenleme turunda artırılır. main.py banner ve README bunu kullanır.
-VERSION = "2.21.0"
+VERSION = "2.24.0"
 
 # Tüm dosya/klasör işlemlerinin kökü (kullanıcı açıkça farklı bir yol vermedikçe)
 PROJECT_ROOT = Path.cwd().resolve()
@@ -17,7 +17,9 @@ PLANNER_ESCALATION = os.getenv("SUPER_AGENT_PLANNER_ESCALATION", "gemma4:12b-it-
 EXECUTOR_ESCALATION = os.getenv("SUPER_AGENT_EXECUTOR_ESCALATION", "gemma4:12b-it-qat")
 ESCALATION_NUM_CTX = int(os.getenv("SUPER_AGENT_ESCALATION_NUM_CTX", "6144"))
 ESCALATION_KEEP_ALIVE = os.getenv("SUPER_AGENT_ESCALATION_KEEP_ALIVE", "2m")
-OLLAMA_THINKING = os.getenv("SUPER_AGENT_OLLAMA_THINKING", "0") == "1"
+OLLAMA_THINKING = os.getenv("SUPER_AGENT_OLLAMA_THINKING", "1") != "0"
+SHOW_THINKING = os.getenv("SUPER_AGENT_SHOW_THINKING")
+THINKING_MAX_CHARS = max(600, min(1200, int(os.getenv("SUPER_AGENT_THINKING_MAX_CHARS", "900"))))
 MAX_FIX_LOOPS = int(os.getenv("SUPER_AGENT_MAX_FIX_LOOPS", "8"))
 ESCALATE_PLANNER_AFTER = int(os.getenv("SUPER_AGENT_ESCALATE_PLANNER_AFTER", "2"))
 ESCALATE_EXECUTOR_AFTER = int(os.getenv("SUPER_AGENT_ESCALATE_EXECUTOR_AFTER", "2"))

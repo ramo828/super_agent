@@ -69,12 +69,22 @@ def create_task_root(workspace: Path | None = None) -> tuple[str, Path]:
     task_root = parent / run_id
     task_root.mkdir(mode=0o700)
     marker = task_root / ".super-agent-owned.json"
-    marker.write_text(json.dumps({
-        "run_id": run_id,
-        "pid": os.getpid(),
-        "created_at": time.time(),
-    }), encoding="utf-8")
-    os.chmod(marker, 0o600)
+    try:
+        marker.write_text(json.dumps({
+            "run_id": run_id,
+            "pid": os.getpid(),
+            "created_at": time.time(),
+        }), encoding="utf-8")
+        os.chmod(marker, 0o600)
+    except OSError as exc:
+        from .cleanup import _remove_entry
+        try:
+            _remove_entry(task_root)
+        except OSError as cleanup_exc:
+            raise OSError(
+                f"Task ownership marker creation failed ({exc}); partial task root cleanup failed ({cleanup_exc})."
+            ) from exc
+        raise
     return run_id, task_root
 
 
@@ -83,6 +93,8 @@ def cleanup_task_root(task_root: Path, workspace: Path | None = None) -> None:
     candidate = Path(task_root).expanduser()
     if candidate.is_symlink():
         raise ValueError(f"Refusing to clean a symlink task root: {candidate}")
+    if not candidate.exists():
+        return
     candidate = candidate.resolve()
     if candidate.parent.name != ".super_agent_tasks" or candidate.parent.parent != root:
         raise ValueError(f"Refusing to clean a path outside the task workspace: {candidate}")
@@ -94,6 +106,24 @@ def cleanup_task_root(task_root: Path, workspace: Path | None = None) -> None:
         raise ValueError(f"Task ownership marker does not match: {candidate}")
     from .cleanup import _remove_entry
     _remove_entry(candidate)
+
+
+def cleanup_task_root_retry(
+    task_root: Path,
+    workspace: Path | None = None,
+    *,
+    attempts: int = 2,
+) -> tuple[bool, str | None]:
+    last_error = None
+    for _ in range(max(1, attempts)):
+        try:
+            cleanup_task_root(task_root, workspace)
+            if Path(task_root).exists():
+                raise OSError(f"Task root still exists after cleanup: {task_root}")
+            return True, None
+        except (OSError, ValueError) as exc:
+            last_error = str(exc)
+    return False, last_error
 
 
 @contextmanager

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -134,8 +136,8 @@ BUILTIN_SKILLS = (
         "name": "create-skill",
         "description": "Create and validate a declarative, non-executable Super Agent skill.",
         "triggers": ["create super agent skill", "create skill", "new declarative skill", "declarative skill", "skill manager create", "yeni skill olustur", "skill olustur"],
-        "tools": ["skill_ekle", "skills_listesi"],
-        "instructions": "Use the skill manager to add a concise skill with specific triggers, available tool names, bounded instructions, and safety limits. Skills are declarative JSON only and must never execute code. Verify it appears in the skill list and is selected for relevant requests.",
+        "tools": ["skill_ekle", "skills_listesi", "skill_detayi"],
+        "instructions": "Use the skill manager to add a concise SKILL.md playbook with specific triggers, only required tools, measurable criteria, anti-patterns, and cleanup rules. Skills are declarative and never execute code. Verify it appears in the catalog and is selected for relevant requests.",
     },
     {
         "name": "troubleshoot",
@@ -175,6 +177,102 @@ BUILTIN_SKILLS = (
 )
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,39}$")
+_REPOSITORY_SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+_SKILL_WORKFLOW = (
+    "Workflow: 1) confirm scope and assumptions; 2) use only the selected tools; "
+    "3) verify every measurable success criterion; 4) publish only the requested "
+    "result and remove task-owned temporary files."
+)
+_SKILL_LIST_FIELDS = {
+    "triggers", "tools", "success_criteria", "anti_patterns", "cleanup_rules", "excludes", "examples",
+}
+
+
+def _read_markdown_skill(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError(f"{path}: SKILL.md front matter is required")
+    try:
+        end = next(index for index in range(1, len(lines)) if lines[index].strip() == "---")
+    except StopIteration as exc:
+        raise ValueError(f"{path}: unterminated SKILL.md front matter") from exc
+
+    data: dict = {}
+    current = None
+    for line in lines[1:end]:
+        if line and not line[0].isspace() and ":" in line:
+            current, value = line.split(":", 1)
+            current = current.strip()
+            value = value.strip()
+            if current in _SKILL_LIST_FIELDS:
+                data[current] = []
+            elif value == "|":
+                data[current] = ""
+            else:
+                parsed = _frontmatter_scalar(value)
+                data[current] = int(parsed) if current == "priority" else parsed
+            continue
+        if current is None:
+            continue
+        stripped = line.strip()
+        if current in _SKILL_LIST_FIELDS and stripped.startswith("- "):
+            data[current].append(_frontmatter_scalar(stripped[2:].strip()))
+        elif current == "instructions":
+            data[current] = "\n".join(filter(None, (data.get(current, ""), line.strip())))
+
+    body = "\n".join(lines[end + 1:]).strip()
+    if body:
+        data["instructions"] = "\n".join(filter(None, (data.get("instructions", ""), body)))
+    data.setdefault("anti_patterns", [])
+    data.setdefault("cleanup_rules", [])
+    data["source"] = "repository"
+    return data
+
+
+def _frontmatter_scalar(value: str) -> str:
+    if value.startswith('"'):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return value.strip('"')
+        return parsed if isinstance(parsed, str) else str(parsed)
+    return value.strip("\"'")
+
+
+def repository_skills(directory: Path | None = None) -> list[dict]:
+    root = Path(directory or _REPOSITORY_SKILLS_DIR).resolve()
+    if not root.exists():
+        return []
+    if not root.is_dir():
+        raise ValueError(f"Repository skill directory is not a directory: {root}")
+    result = []
+    for path in sorted(root.glob("*/SKILL.md")):
+        if path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise ValueError(f"Repository skill must stay inside its directory: {path}")
+        data = _read_markdown_skill(path)
+        required = {
+            "name", "description", "triggers", "tools", "success_criteria",
+            "instructions", "anti_patterns", "cleanup_rules", "examples",
+        }
+        missing = sorted(
+            field for field in required
+            if field not in data or (field != "tools" and not data[field])
+        )
+        if missing:
+            raise ValueError(f"{path}: required SKILL.md fields are empty or missing: {', '.join(missing)}")
+        if not 3 <= len(data["success_criteria"]) <= 8:
+            raise ValueError(f"{path}: 3-8 measurable success criteria are required")
+        if not 1 <= len(data["examples"]) <= 4:
+            raise ValueError(f"{path}: 1-4 example scenarios are required")
+        if "workflow:" not in data["instructions"].casefold():
+            raise ValueError(f"{path}: instructions must define a final-output and cleanup workflow")
+        from .tools import TOOL_MAP
+        unknown = sorted(set(data["tools"]) - TOOL_MAP.keys())
+        if unknown:
+            raise ValueError(f"{path}: unknown registered tools: {', '.join(unknown)}")
+        result.append(_validate_skill(data, str(path)))
+    return result
 
 
 def _normalize(text: str) -> str:
@@ -222,10 +320,28 @@ def _validate_skill(skill: object, source: str) -> dict:
         ]
     if (
         not isinstance(criteria, list)
-        or len(criteria) > 8
+        or not 3 <= len(criteria) <= 8
         or not all(isinstance(item, str) and 1 <= len(item.strip()) <= 300 for item in criteria)
     ):
-        raise ValueError(f"{source}: success_criteria 0-8 adet, 1-300 karakterlik metin olmalı")
+        raise ValueError(f"{source}: success_criteria 3-8 adet, 1-300 karakterlik metin olmalı")
+    anti_patterns = skill.get("anti_patterns", [])
+    cleanup_rules = skill.get("cleanup_rules", [])
+    for field, value in (("anti_patterns", anti_patterns), ("cleanup_rules", cleanup_rules)):
+        if not isinstance(value, list) or len(value) > 8 or not all(
+            isinstance(item, str) and 1 <= len(item.strip()) <= 300 for item in value
+        ):
+            raise ValueError(f"{source}: {field} 0-8 adet, 1-300 karakterlik metin olmalı")
+    examples = skill.get("examples")
+    if examples is None:
+        examples = [
+            "Input: Complete a bounded task. Expected: verify the requested outcome and remove temporary files."
+        ]
+    if (
+        not isinstance(examples, list)
+        or not 1 <= len(examples) <= 4
+        or not all(isinstance(item, str) and 1 <= len(item.strip()) <= 300 for item in examples)
+    ):
+        raise ValueError(f"{source}: examples 1-4 adet, 1-300 karakterlik metin olmalı")
     result = {
         "name": name,
         "description": description.strip(),
@@ -235,6 +351,9 @@ def _validate_skill(skill: object, source: str) -> dict:
         "excludes": [item.strip() for item in excludes],
         "priority": priority,
         "success_criteria": [item.strip() for item in criteria],
+        "anti_patterns": [item.strip() for item in anti_patterns],
+        "cleanup_rules": [item.strip() for item in cleanup_rules],
+        "examples": [item.strip() for item in examples],
         "source": source,
     }
     return result
@@ -253,56 +372,167 @@ def user_skills(directory: Path | None = None) -> list[dict]:
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Skill dosyası okunamadı: {path}: {exc}") from exc
         result.append(_validate_skill(data, str(path)))
+    for path in sorted(root.glob("*/SKILL.md")):
+        if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError(f"User skill must stay inside its directory: {path}")
+        data = _read_markdown_skill(path)
+        required_fields = (
+            "name", "description", "triggers", "tools", "success_criteria",
+            "instructions", "anti_patterns", "cleanup_rules", "examples",
+        )
+        missing = sorted(
+            field for field in required_fields
+            if field not in data or (field != "tools" and not data[field])
+        )
+        if missing:
+            raise ValueError(f"{path}: required SKILL.md fields are empty or missing: {', '.join(missing)}")
+        if not 3 <= len(data["success_criteria"]) <= 8:
+            raise ValueError(f"{path}: 3-8 measurable success criteria are required")
+        if not 1 <= len(data["examples"]) <= 4:
+            raise ValueError(f"{path}: 1-4 example scenarios are required")
+        if "workflow:" not in data["instructions"].casefold():
+            raise ValueError(f"{path}: instructions must define a final-output and cleanup workflow")
+        result.append(_validate_skill(data, str(path)))
     return result
 
 
 def all_skills(directory: Path | None = None) -> list[dict]:
-    skills = [dict(skill, source="builtin") for skill in BUILTIN_SKILLS]
-    for skill in skills:
-        skill.setdefault("success_criteria", [
+    builtin = []
+    for skill in BUILTIN_SKILLS:
+        value = dict(skill, source="builtin")
+        value.setdefault("success_criteria", [
             "İstenen sonucu çalışma kanıtıyla sağlar",
             "Kapsam, onay ve güvenlik sınırlarına uyur",
             "Başarısız/uygulanamayan durumda uydurma yapmaz",
         ])
-    return [_validate_skill(skill, str(skill.get("source") or "builtin")) for skill in skills] + user_skills(directory)
+        builtin.append(_validate_skill(value, "builtin"))
+    merged = {skill["name"]: skill for skill in builtin}
+    for skill in repository_skills():
+        merged[skill["name"]] = skill
+    for skill in user_skills(directory):
+        merged[skill["name"]] = skill
+    return list(merged.values())
+
+
+def skill_catalog(directory: Path | None = None) -> list[dict]:
+    """Return only discovery metadata; selected playbooks are loaded separately."""
+    return [
+        {"name": skill["name"], "description": skill["description"]}
+        for skill in all_skills(directory)
+    ]
+
+
+def load_skill(name: str, directory: Path | None = None) -> dict | None:
+    return next((skill for skill in all_skills(directory) if skill["name"] == name), None)
+
+
+def _feedback_path() -> Path:
+    return config.SKILLS_DIR.parent / "skill_feedback.json"
+
+
+def _read_feedback() -> dict:
+    path = _feedback_path()
+    if not path.exists():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Skill feedback could not be read: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError("Skill feedback must be a JSON object.")
+    return value
+
+
+def record_outcome(name: str, success: bool, failure_reasons: list[str] | None = None) -> None:
+    feedback = _read_feedback()
+    history = feedback.get(name, [])
+    if not isinstance(history, list):
+        history = []
+    entry = {
+        "success": bool(success),
+        "failure_reasons": [str(item)[:160] for item in (failure_reasons or [])[:8]],
+    }
+    feedback[name] = (history + [entry])[-20:]
+    path = _feedback_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=path.parent, prefix=".skill-feedback-", delete=False,
+        ) as file:
+            json.dump(feedback, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+            temporary = Path(file.name)
+        os.replace(temporary, path)
+    finally:
+        if temporary and temporary.exists():
+            temporary.unlink()
+
+
+def failure_notes(name: str) -> list[str]:
+    history = _read_feedback().get(name, [])
+    if not isinstance(history, list):
+        return []
+    return [
+        reason
+        for item in history[-3:] if isinstance(item, dict) and not item.get("success")
+        for reason in item.get("failure_reasons", []) if isinstance(reason, str)
+    ][-8:]
 
 
 def add_skill(name: str, description: str, triggers: list[str], instructions: str,
               directory: Path | None = None, *, tools: list[str] | None = None,
               success_criteria: list[str] | None = None, excludes: list[str] | None = None,
-              priority: int = 0) -> Path:
+              priority: int = 0, anti_patterns: list[str] | None = None,
+              cleanup_rules: list[str] | None = None,
+              examples: list[str] | None = None) -> Path:
     if tools:
         from .tools import TOOL_MAP
         unknown = sorted(set(tools) - TOOL_MAP.keys())
         if unknown:
             raise ValueError(f"Kayıtsız araç adları: {', '.join(unknown)}")
+    instructions = instructions.strip()
+    if "workflow:" not in instructions.casefold():
+        instructions = f"{instructions}\n\n{_SKILL_WORKFLOW}"
     payload = _validate_skill(
         {
             "name": name, "description": description, "triggers": triggers, "instructions": instructions,
             "tools": tools or [], "success_criteria": success_criteria,
             "excludes": excludes or [], "priority": priority,
+            "anti_patterns": anti_patterns or ["Do not bypass safety or report unverified success."],
+            "cleanup_rules": cleanup_rules or ["Remove only temporary files owned by this task."],
+            "examples": examples,
         },
         "new skill",
     )
     root = Path(directory or config.SKILLS_DIR)
-    root.mkdir(parents=True, exist_ok=True)
-    target = root / f"{payload['name']}.json"
-    if target.exists() or any(item["name"] == payload["name"] for item in BUILTIN_SKILLS):
+    target_dir = root / payload["name"]
+    target = target_dir / "SKILL.md"
+    if target.exists() or (root / f"{payload['name']}.json").exists() or any(item["name"] == payload["name"] for item in BUILTIN_SKILLS):
         raise FileExistsError(f"Skill zaten var: {payload['name']}")
-    target.write_text(
-        json.dumps(
-            {
-                key: payload[key]
-                for key in (
-                    "name", "description", "triggers", "instructions", "tools",
-                    "success_criteria", "excludes", "priority",
-                )
-            },
-            ensure_ascii=False,
-            indent=2,
-        ) + "\n",
-        encoding="utf-8",
-    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    fields = [
+        ("name", payload["name"]),
+        ("description", payload["description"]),
+        ("triggers", payload["triggers"]),
+        ("tools", payload["tools"]),
+        ("success_criteria", payload["success_criteria"]),
+        ("excludes", payload["excludes"]),
+        ("anti_patterns", payload["anti_patterns"]),
+        ("cleanup_rules", payload["cleanup_rules"]),
+        ("examples", payload["examples"]),
+        ("priority", payload["priority"]),
+    ]
+    lines = ["---"]
+    for key, value in fields:
+        if isinstance(value, list):
+            lines.append(f"{key}:")
+            lines.extend(f"  - {json.dumps(item, ensure_ascii=False)}" for item in value)
+        else:
+            lines.append(f"{key}: {json.dumps(value, ensure_ascii=False)}")
+    lines.extend(["instructions: |", *[f"  {line}" for line in payload["instructions"].splitlines()], "---", ""])
+    target.write_text("\n".join(lines), encoding="utf-8")
     return target
 
 
@@ -336,6 +566,53 @@ def select_skills(request: str, directory: Path | None = None, limit: int = 3) -
     return [skill for _, _, skill in selected[:max(0, limit)]]
 
 
+def validate_skill_criteria(
+    skill: dict,
+    artifact_report: dict | None,
+    *,
+    task_verified: bool,
+) -> list[dict]:
+    criteria = skill.get("success_criteria") or ["Task outcome is verified."]
+    if not isinstance(criteria, list) or not 3 <= len(criteria) <= 8:
+        return [{
+            "criterion": "Skill must define 3-8 measurable success criteria.",
+            "passed": False,
+            "evidence": "invalid skill contract",
+        }]
+    artifact_checks = {
+        item.get("criterion", "").strip("[]").casefold(): bool(item.get("passed"))
+        for item in (artifact_report or {}).get("criteria") or []
+    }
+    results = []
+    for criterion in criteria:
+        normalized = _normalize(criterion)
+        if artifact_report is None:
+            passed = task_verified
+            evidence = "verified task outcome" if passed else "task execution or verification failed"
+        elif any(token in normalized for token in ("cleanup", "temporary", "task root", "generator")):
+            passed = artifact_checks.get("cleanup", False)
+            evidence = "artifact cleanup criterion"
+        elif any(token in normalized for token in ("dimension", "boyut")):
+            passed = artifact_checks.get("dimensions", False)
+            evidence = "artifact dimensions criterion"
+        elif any(token in normalized for token in ("deliver", "delivery", "final path")):
+            passed = artifact_checks.get("delivery", False)
+            evidence = "artifact delivery criterion"
+        elif any(token in normalized for token in ("format", "valid", "exists", "path", "file", "dosya", "image")):
+            passed = artifact_checks.get("artifact", False) and artifact_checks.get("format", False)
+            evidence = "artifact existence and format criteria"
+        else:
+            passed = bool(artifact_report.get("criteria_passed")) and task_verified
+            evidence = "task and artifact success criteria"
+        results.append({"criterion": criterion, "passed": passed, "evidence": evidence})
+    return results
+
+
+def skill_criteria_passed(results: dict[str, list[dict]]) -> bool:
+    return bool(results) and all(checks and all(bool(item.get("passed")) for item in checks)
+                                 for checks in results.values())
+
+
 def prompt_context(skills: list[dict]) -> str:
     if not skills:
         return ""
@@ -345,9 +622,17 @@ def prompt_context(skills: list[dict]) -> str:
     for skill in skills:
         tools = ", ".join(skill.get("tools") or [])
         criteria = "; ".join(skill.get("success_criteria") or [])
+        examples = "; ".join(skill.get("examples") or [])
+        anti_patterns = "; ".join(skill.get("anti_patterns") or [])
+        cleanup_rules = "; ".join(skill.get("cleanup_rules") or [])
+        failures = "; ".join(failure_notes(skill["name"]))
         sections.append(
             f"- {skill['name']} (priority={skill.get('priority', 0)}): {skill['instructions'][:1600]}"
             + (f" Mevcut araç adayları: {tools}." if tools else "")
             + (f" Başarı ölçütleri: {criteria}." if criteria else "")
+            + (f" Örnek: {examples}." if examples else "")
+            + (f" Anti-patterns: {anti_patterns}." if anti_patterns else "")
+            + (f" Cleanup: {cleanup_rules}." if cleanup_rules else "")
+            + (f" Önceki başarısızlıklardan güvenli notlar: {failures}." if failures else "")
         )
     return "\n".join(sections)[:8000]

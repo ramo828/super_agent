@@ -286,13 +286,14 @@ def _android_output_path(path: str) -> Path:
 def _confirm_android_change(device_id: str, description: str) -> bool:
     if not sys.stdin.isatty():
         return False
-    try:
-        answer = input(
-            f"Android cihaz {device_id} üzerinde değişiklik: {description}. Devam edilsin mi? [e/H] "
-        ).strip().lower()
-    except EOFError:
-        return False
-    return answer in ("e", "evet", "y", "yes")
+    from .. import cli_ui
+    return cli_ui.ask_choice(
+        "Android cihazında değişiklik için onay",
+        ["Devam et (bir kez)", "Reddet"],
+        default=2,
+        details=f"Cihaz: {device_id}\nİşlem: {description}",
+        aliases={"e": 1, "evet": 1, "y": 1, "yes": 1, "h": 2, "hayır": 2, "hayir": 2, "n": 2},
+    ) == 1
 
 
 def _redact_android_output(text: str) -> str:

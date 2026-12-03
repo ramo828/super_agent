@@ -192,11 +192,18 @@ def _akisi_oku(
     deadline: float,
     progress_callback: Callable[[float], None] | None = None,
     started_at: float | None = None,
+    thinking_callback: Callable[[], None] | None = None,
 ) -> dict:
     """Read Ollama's newline-delimited response while preserving its final message shape."""
     iter_lines = getattr(response, "iter_lines", None)
     if not callable(iter_lines):
-        return response.json()
+        data = response.json()
+        message = data.get("message") if isinstance(data, dict) else None
+        if thinking_callback and isinstance(message, dict) and any(
+            message.get(key) for key in ("thinking", "reasoning", "reasoning_content")
+        ):
+            thinking_callback()
+        return data
 
     started_at = time.monotonic() if started_at is None else started_at
     message: dict = {}
@@ -228,6 +235,8 @@ def _akisi_oku(
                 value = partial.get(key)
                 if isinstance(value, str) and value:
                     thinking.append(value)
+                    if thinking_callback:
+                        thinking_callback()
             for key, value in partial.items():
                 if key not in {"content", "thinking", "reasoning", "reasoning_content"}:
                     message[key] = value
@@ -263,7 +272,8 @@ def _yeniden_deneme_bekle(deneme: int, deadline: float) -> None:
 def ollama_chat(model: str, messages: list, tools: list | None = None, temperature: float = 0.2,
                 num_predict: int | None = None, json_modu: bool = False,
                 timeout_budget: float | None = None,
-                progress_callback: Callable[[float], None] | None = None) -> dict:
+                progress_callback: Callable[[float], None] | None = None,
+                thinking_callback: Callable[[], None] | None = None) -> dict:
     """Stream Ollama output, expose safe progress callbacks, and raise OllamaHata on failure."""
     mesajlar = _mesajlari_temizle(messages)
     tahmin = num_predict or config.NUM_PREDICT
@@ -284,7 +294,7 @@ def ollama_chat(model: str, messages: list, tools: list | None = None, temperatu
             "keep_alive": config.ESCALATION_KEEP_ALIVE if agir else config.KEEP_ALIVE,
             "options": {"temperature": temperature, "num_ctx": ctx, "num_predict": tahmin},
         }
-        if model.startswith("gemma4") or model in {"gemma4-claude:latest", "claude-coder:latest"}:
+        if re.search(r"(?:qwen3|deepseek-r1|qwq|gemma4|claude-coder|reason|think)", model, re.I):
             p["think"] = config.OLLAMA_THINKING
         if arac:
             p["tools"] = arac
@@ -324,7 +334,13 @@ def ollama_chat(model: str, messages: list, tools: list | None = None, temperatu
             deadline_timer.start()
             try:
                 if resp.status_code == 200:
-                    data = _akisi_oku(resp, deadline, progress_callback, request_started_at)
+                    data = _akisi_oku(
+                        resp,
+                        deadline,
+                        progress_callback,
+                        request_started_at,
+                        thinking_callback,
+                    )
                     break
                 govde = (resp.text or "")[:500]
             finally:
@@ -378,6 +394,8 @@ def ollama_chat(model: str, messages: list, tools: list | None = None, temperatu
     out["content"] = content
     if thinking:
         out["thinking"] = thinking
+        if thinking_callback:
+            thinking_callback()
     out["_model"] = model
     if data.get("done_reason") == "length":
         out["_kesildi"] = True  # num_predict yetmedi: çıktı yarım olabilir

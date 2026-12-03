@@ -973,7 +973,7 @@ def test_skill_manager_matches_and_stores_non_executable_skills():
             "Inspect the existing QML and tests before suggesting changes. `import os` is plain text.",
             directory=root,
         )
-        assert path.suffix == ".json"
+        assert path.name == "SKILL.md"
         assert not list(root.glob("*.py"))
         selected = skill_manager.select_skills("Build a QML app", directory=root)
         assert any(skill["name"] == "qml_helpers" for skill in selected)

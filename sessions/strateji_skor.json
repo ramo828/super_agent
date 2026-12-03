@@ -1,8 +1,8 @@
 {
   "strateji": {
     "web_arastirma": {
-      "skor": 6.0,
-      "n": 6,
+      "skor": 21.0,
+      "n": 21,
       "son_neden": "web_getir"
     },
     "klasor_ok": {
@@ -16,6 +16,6 @@
       "son_neden": "[REDACTED].py"
     }
   },
-  "toplam_odul": 9,
+  "toplam_odul": 24,
   "toplam_ceza": 0
 }

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "super-agent"
-version = "2.21.0"
+version = "2.24.0"
 description = "Local-first AI agent with Ollama integration"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -55,7 +55,7 @@ super-agent = "super_agent.main:main"
 include = ["super_agent", "super_agent.*"]
 
 [tool.setuptools.package-data]
-super_agent = ["modeller.json"]
+super_agent = ["modeller.json", "skills/*/SKILL.md"]
 
 [tool.ruff]
 target-version = "py310"

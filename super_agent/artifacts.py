@@ -18,15 +18,16 @@ _EXTENSIONS = {
     "png": ".png", "jpg": ".jpg", "jpeg": ".jpeg", "gif": ".gif",
     "webp": ".webp", "svg": ".svg", "pdf": ".pdf", "csv": ".csv",
     "markdown": ".md", "md": ".md", "txt": ".txt", "text": ".txt",
-    "json": ".json", "xlsx": ".xlsx", "zip": ".zip",
+    "json": ".json", "jsonl": ".jsonl", "xlsx": ".xlsx", "docx": ".docx", "zip": ".zip",
 }
 _FILE_PATH_RE = re.compile(
-    r"(?<![\w./-])(?:[\w.-]+/)*[\w.-]+\.(?:png|jpe?g|gif|webp|svg|pdf|csv|md|txt|json|xlsx|zip)\b",
+    r"(?<![\w./-])(?:[\w.-]+/)*[\w.-]+\.(?:png|jpe?g|gif|webp|svg|pdf|csv|md|txt|jsonl?|xlsx|docx|zip)\b",
     re.I,
 )
 _DIMENSIONS_RE = re.compile(r"(?<!\d)(\d{1,5})\s*[x×]\s*(\d{1,5})(?!\d)")
+_DATASET_TARGET_RE = re.compile(r"\b(?:target|hedef)\s*[=:]\s*([\d,]+)\b", re.I)
 _OUTPUT_INTENT_RE = re.compile(
-    r"\b(?:create|generate|save|write|export|produce|make|deliver|attach|give|return|output|provide|"
+    r"\b(?:create|generate|save|write|export|produce|make|deliver|attach|give|return|output|provide|collect|scrape|download|"
     r"olu[sş]tur|uret|kaydet|yaz|hazirla|ver|teslim|cikar|"
     r"oluştur|üret|hazırla|çıkar)\b",
     re.I,
@@ -61,6 +62,8 @@ class TaskContract:
     requested_paths: tuple[str, ...] = ()
     dimensions: tuple[int, int] | None = None
     allow_empty_text: bool = False
+    dataset: bool = False
+    dataset_target: int | None = None
 
     @classmethod
     def from_request(cls, request: str) -> TaskContract | None:
@@ -72,7 +75,7 @@ class TaskContract:
             return None
         ext_words = {
             _EXTENSIONS[word]
-            for word in re.findall(r"\b(?:png|jpe?g|gif|webp|svg|pdf|csv|markdown|md|txt|text|json|xlsx|zip)\b", normalized)
+            for word in re.findall(r"\b(?:png|jpe?g|gif|webp|svg|pdf|csv|markdown|md|txt|text|jsonl?|xlsx|docx|zip)\b", normalized)
             if word in _EXTENSIONS
         }
         if not ext_words or not _OUTPUT_INTENT_RE.search(normalized):
@@ -90,11 +93,16 @@ class TaskContract:
             width, height = (int(value) for value in dimensions_match.groups())
             if 1 <= width <= 10000 and 1 <= height <= 10000:
                 dimensions = (width, height)
+        dataset = bool(re.search(r"\b(?:dataset|data\s+set|veri\s+seti|toplu\s+veri)\b", normalized))
+        target_match = _DATASET_TARGET_RE.search(normalized)
+        dataset_target = int(target_match.group(1).replace(",", "")) if target_match else None
         return cls(
             tuple(sorted(ext_words)),
             tuple(dict.fromkeys(paths)),
             dimensions,
             allow_empty_text=bool(".txt" in ext_words and re.search(r"\b(?:empty|bos)\b", normalized)),
+            dataset=dataset,
+            dataset_target=dataset_target,
         )
 
     def prompt(self, task_root: Path | None = None) -> str:
@@ -122,7 +130,26 @@ class TaskContract:
             "requested_paths": list(self.requested_paths),
             "dimensions": list(self.dimensions) if self.dimensions else None,
             "allow_empty_text": self.allow_empty_text,
+            "dataset": self.dataset,
+            "dataset_target": self.dataset_target,
+            "success_criteria": self.success_criteria,
         }
+
+    @property
+    def success_criteria(self) -> list[str]:
+        criteria = [
+            "[artifact] Every requested output exists and validates.",
+            "[format] Each output has the requested format.",
+        ]
+        if self.dimensions:
+            criteria.append("[dimensions] Raster output matches the requested dimensions.")
+        if self.dataset:
+            criteria.append("[dataset] Target or source exhaustion is verified and the declared schema is preserved.")
+        criteria.extend([
+            "[cleanup] The temporary task root and its helper files are removed.",
+            "[delivery] The response contains only the final artifact path or paths.",
+        ])
+        return criteria
 
 
 def snapshot_outputs(root: Path, *, max_files: int = 50_000) -> dict[str, tuple[int, int]]:
@@ -234,16 +261,49 @@ def _validate_file(
             raise ValueError("SVG root element is missing")
     elif suffix == ".json":
         json.loads(path.read_text(encoding="utf-8"))
+    elif suffix == ".jsonl":
+        rows = 0
+        fields = None
+        with path.open("r", encoding="utf-8") as stream:
+            for line_number, line in enumerate(stream, 1):
+                if not line.strip():
+                    raise ValueError(f"JSONL contains an empty line at {line_number}")
+                value = json.loads(line)
+                if not isinstance(value, dict):
+                    raise ValueError(f"JSONL record {line_number} is not an object")
+                current_fields = list(value)
+                if fields is None:
+                    fields = current_fields
+                elif set(fields) != set(current_fields):
+                    raise ValueError(f"JSONL record {line_number} does not match the first record's fields")
+                rows += 1
+        if rows == 0:
+            raise ValueError("JSONL contains no records")
+        info["records"] = rows
+        info["fields"] = fields or []
     elif suffix == ".csv":
         with path.open("r", encoding="utf-8-sig", newline="") as stream:
-            if not next(csv.reader(stream), None):
+            reader = csv.reader(stream)
+            fields = next(reader, None)
+            if not fields:
                 raise ValueError("CSV has no header/row")
-    elif suffix == ".zip":
+            rows = sum(1 for _ in reader)
+            info["records"] = rows
+            info["fields"] = fields
+    elif suffix in {".zip", ".docx", ".xlsx"}:
         with zipfile.ZipFile(path) as archive:
-            if len(archive.infolist()) > 10_000 or sum(item.file_size for item in archive.infolist()) > 128 * 1024 * 1024:
+            members = archive.infolist()
+            if len(members) > 10_000 or sum(item.file_size for item in members) > 128 * 1024 * 1024:
                 raise ValueError("ZIP exceeds validation limits")
             if archive.testzip() is not None:
                 raise ValueError("ZIP contains a corrupt member")
+            names = {item.filename for item in members}
+            required = {
+                ".docx": {"[Content_Types].xml", "word/document.xml"},
+                ".xlsx": {"[Content_Types].xml", "xl/workbook.xml"},
+            }.get(suffix)
+            if required and not required <= names:
+                raise ValueError(f"{suffix} package is missing required members: {', '.join(sorted(required - names))}")
     elif suffix in {".md", ".txt"}:
         if not path.read_text(encoding="utf-8").strip() and not (suffix == ".txt" and allow_empty_text):
             raise ValueError("text file is empty")
@@ -323,7 +383,43 @@ def validate_outputs(
             ))
         except (OSError, ValueError, json.JSONDecodeError, ElementTree.ParseError, zipfile.BadZipFile, csv.Error) as exc:
             errors.append(f"{path}: {exc}")
-    return {"basarili": not errors, "artifacts": artifacts, "hatalar": errors}
+    report = {"basarili": not errors, "artifacts": artifacts, "hatalar": errors}
+    if contract.dataset:
+        dataset_report = None
+        marker = task_root / ".super-agent-dataset-report.json" if task_root else None
+        if marker and marker.is_file() and not marker.is_symlink():
+            try:
+                candidate = json.loads(marker.read_text(encoding="utf-8"))
+                if isinstance(candidate, dict) and candidate.get("schema_version") == 1:
+                    dataset_report = candidate
+            except (OSError, json.JSONDecodeError):
+                dataset_report = None
+        job_id = str((dataset_report or {}).get("job_id") or "")
+        job_removed = bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}", job_id))
+        if job_removed:
+            job_dir = root / ".super_agent_datasets" / job_id
+            job_removed = not job_dir.exists() and not job_dir.is_symlink()
+        dataset_ok = bool(
+            dataset_report
+            and job_removed
+            and isinstance(dataset_report.get("records"), int)
+            and dataset_report.get("records", 0) > 0
+            and isinstance(dataset_report.get("schema"), dict)
+            and dataset_report.get("schema")
+            and (
+                dataset_report.get("source_exhausted")
+                or dataset_report.get("records", 0) >= (contract.dataset_target or dataset_report.get("target", 1))
+            )
+            and len(artifacts) == 1
+            and artifacts[0].get("records") == dataset_report.get("records")
+            and artifacts[0].get("fields") == list(dataset_report["schema"])
+        )
+        report["dataset_report"] = dataset_report
+        if not dataset_ok:
+            errors.append("Dataset target/exhaustion, schema, and final record count could not be verified.")
+            report["basarili"] = False
+            report["hatalar"] = errors
+    return report
 
 
 def publish_outputs(
@@ -379,4 +475,73 @@ def publish_outputs(
             ))
         except (OSError, ValueError, json.JSONDecodeError, ElementTree.ParseError, zipfile.BadZipFile, csv.Error) as exc:
             return {"basarili": False, "artifacts": published, "hatalar": [f"Teslim kopyası doğrulanamadı: {exc}"]}
-    return {"basarili": True, "artifacts": published, "hatalar": []}
+    return {
+        "basarili": True,
+        "artifacts": published,
+        "hatalar": [],
+        **({"dataset_report": validation["dataset_report"]} if validation.get("dataset_report") else {}),
+    }
+
+
+def evaluate_success_criteria(
+    contract: TaskContract,
+    report: dict,
+    *,
+    cleanup_complete: bool,
+    final_paths_only: bool,
+) -> dict:
+    artifacts = report.get("artifacts") or []
+    artifact_ok = bool(report.get("basarili")) and all(
+        isinstance(item, dict)
+        and isinstance(item.get("path"), str)
+        and Path(item["path"]).is_file()
+        and not Path(item["path"]).is_symlink()
+        for item in artifacts
+    ) and len(artifacts) == len(contract.extensions)
+    format_ok = artifact_ok and all(
+        item.get("extension") == extension
+        for item, extension in zip(artifacts, contract.extensions)
+    )
+    pngs = [item for item in artifacts if isinstance(item, dict) and item.get("extension") == ".png"]
+    dimensions_ok = not contract.dimensions or bool(pngs) and all(
+        item.get("dimensions") == list(contract.dimensions) for item in pngs
+    )
+    checks = [
+        {"criterion": "[artifact]", "passed": artifact_ok},
+        {"criterion": "[format]", "passed": format_ok},
+    ]
+    if contract.dimensions:
+        checks.append({"criterion": "[dimensions]", "passed": dimensions_ok})
+    if contract.dataset:
+        dataset_report = report.get("dataset_report") or {}
+        dataset_ok = bool(
+            artifact_ok
+            and dataset_report.get("schema")
+            and (
+                dataset_report.get("source_exhausted")
+                or dataset_report.get("records", 0) >= (
+                    contract.dataset_target or dataset_report.get("target", 1)
+                )
+            )
+            and len(artifacts) == 1
+            and artifacts[0].get("records") == dataset_report.get("records")
+            and artifacts[0].get("fields") == list(dataset_report.get("schema") or {})
+        )
+        checks.append({"criterion": "[dataset]", "passed": dataset_ok})
+    checks.extend([
+        {"criterion": "[cleanup]", "passed": cleanup_complete},
+        {"criterion": "[delivery]", "passed": final_paths_only and artifact_ok},
+    ])
+    passed = all(check["passed"] for check in checks)
+    errors = list(report.get("hatalar") or [])
+    errors.extend(
+        f"Success criterion failed: {check['criterion']}"
+        for check in checks if not check["passed"]
+    )
+    return {
+        **report,
+        "basarili": passed,
+        "criteria_passed": passed,
+        "criteria": checks,
+        "hatalar": list(dict.fromkeys(errors)),
+    }

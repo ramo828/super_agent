@@ -1,5 +1,5 @@
 {
-  "son_guncelleme": "2026-12-02T19:12:18",
+  "son_guncelleme": "2026-12-03T01:53:08",
   "dosyalar": {
     "/tmp/tmpi472f_sp/clock/main.py": {
       "ozet": "[py, 7 satır] fonksiyonlar: index",
@@ -168,6 +168,286 @@
       "boyut": 576,
       "yazma_sayisi": 1,
       "son_degisiklik": "2026-12-02T19:12:18"
+    },
+    "/tmp/tmp_z8fcuuq/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T00:14:31",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T00:14:31"
+    },
+    "/tmp/tmpyvq75aer/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T00:14:31",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T00:14:31"
+    },
+    "/tmp/tmpyvq75aer/clock/requirements.txt": {
+      "ozet": "[txt, 2 satır] fastapi",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T00:14:31",
+      "boyut": 16,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T00:14:31"
+    },
+    "/tmp/tmpi6qpp916/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T00:14:31",
+      "boyut": 170,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T00:14:31"
+    },
+    "/tmp/tmp24kqxa4s/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T00:14:31",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T00:14:31"
+    },
+    "/tmp/tmpmlfg_vpl/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:16:13",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:16:13"
+    },
+    "/tmp/tmpmlfg_vpl/clock/requirements.txt": {
+      "ozet": "[txt, 2 satır] fastapi",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:16:13",
+      "boyut": 16,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:16:13"
+    },
+    "/tmp/tmp5gm9i47c/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:16:13",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:16:13"
+    },
+    "/tmp/tmpib907b32/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:16:13",
+      "boyut": 170,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:16:13"
+    },
+    "/tmp/tmpoprmj89m/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:16:13",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:16:13"
+    },
+    "/tmp/tmpox4bmdqa/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:17:27",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:17:27"
+    },
+    "/tmp/tmpox4bmdqa/clock/requirements.txt": {
+      "ozet": "[txt, 2 satır] fastapi",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:17:27",
+      "boyut": 16,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:17:27"
+    },
+    "/tmp/tmp9ui4nig6/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:17:27",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:17:27"
+    },
+    "/tmp/tmpht600u3c/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:17:27",
+      "boyut": 170,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:17:27"
+    },
+    "/tmp/tmp5wfdchcx/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:17:28",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:17:28"
+    },
+    "/tmp/tmpzpkp8b2x/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:19:29",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:19:29"
+    },
+    "/tmp/tmpzpkp8b2x/clock/requirements.txt": {
+      "ozet": "[txt, 2 satır] fastapi",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:19:29",
+      "boyut": 16,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:19:29"
+    },
+    "/tmp/tmp4jp80oz_/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:19:29",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:19:29"
+    },
+    "/tmp/tmpfy51ns2b/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:19:29",
+      "boyut": 170,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:19:29"
+    },
+    "/tmp/tmpamobzxvq/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:19:29",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:19:29"
+    },
+    "/tmp/tmpi3x1fe3p/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:23:14",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:23:14"
+    },
+    "/tmp/tmpi3x1fe3p/clock/requirements.txt": {
+      "ozet": "[txt, 2 satır] fastapi",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:23:14",
+      "boyut": 16,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:23:14"
+    },
+    "/tmp/tmpfcnw0sa3/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:23:14",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:23:14"
+    },
+    "/tmp/tmpa8icpah_/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:23:14",
+      "boyut": 170,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:23:14"
+    },
+    "/tmp/tmpeqjvpe3x/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:23:14",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:23:14"
+    },
+    "/tmp/tmpvqxa6_vr/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:28:31",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:28:31"
+    },
+    "/tmp/tmpvqxa6_vr/clock/requirements.txt": {
+      "ozet": "[txt, 2 satır] fastapi",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:28:31",
+      "boyut": 16,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:28:31"
+    },
+    "/tmp/tmp9w7tgwt1/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:28:31",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:28:31"
+    },
+    "/tmp/tmpn7sgqb50/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:28:31",
+      "boyut": 170,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:28:31"
+    },
+    "/tmp/tmp5o6h9bqu/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:28:31",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:28:31"
+    },
+    "/tmp/tmpt6cwpqmo/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:53:08",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:53:08"
+    },
+    "/tmp/tmpt6cwpqmo/clock/requirements.txt": {
+      "ozet": "[txt, 2 satır] fastapi",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:53:08",
+      "boyut": 16,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:53:08"
+    },
+    "/tmp/tmpki9i7sbv/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:53:08",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:53:08"
+    },
+    "/tmp/tmp9vk9l8g0/c/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:53:08",
+      "boyut": 170,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:53:08"
+    },
+    "/tmp/tmp9_l45vxb/clock/main.py": {
+      "ozet": "[py, 7 satır] fonksiyonlar: index",
+      "son_islem": "yazıldı",
+      "son_guncelleme": "2026-12-03T01:53:08",
+      "boyut": 171,
+      "yazma_sayisi": 1,
+      "son_degisiklik": "2026-12-03T01:53:08"
     }
   }
 }

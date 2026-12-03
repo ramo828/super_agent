@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from . import cli_ui
+
 
 class EylemSinifi(str, Enum):
     OKU = "oku"
@@ -54,6 +56,7 @@ _YAZMA_ARACLARI = {
     "dosya_yaz", "metin_degistir", "dosya_sil", "klasor_olustur", "dosya_tasi",
     "dosya_kopyala", "csv_yaz", "belge_olustur", "pdf_olustur", "skill_olustur",
     "arayuz_ve_yapi_benzeri_kur",
+    "dataset_append", "dataset_bitir",
 }
 _AG_ARACLARI = {
     "web_ara", "web_getir", "http_istek", "http_istek_stdlib", "dosya_indir",
@@ -77,9 +80,20 @@ _OKU_ARACLARI = {
     "farkli_renk_olasiligi", "fastboot_cihazlari_listele", "git_durum_ve_diff",
     "hafiza_durumu", "hata_ayikla_cikti", "hatirla", "hatirlatici_listele", "kod_ara",
     "matematik_hesapla", "mevcut_dosyalari_listele", "ortam_ve_arac_kontrol",
-    "resim_analiz_et", "skills_listesi", "surec_durum", "surec_log",
+    "resim_analiz_et", "skills_listesi", "skill_detayi", "surec_durum", "surec_log",
+    "dataset_durum",
 }
 _OTURUM_IZINLERI: set[str] = set()
+_APPROVED_DATASET_JOBS: set[str] = set()
+_APPROVED_GITHUB_REPOSITORIES: set[str] = set()
+
+_DATASET_NETWORK_TOOLS = {"dataset_baslat", "dataset_batch_cek"}
+_DATASET_LOCAL_TOOLS = {"dataset_append", "dataset_bitir", "dataset_durum"}
+_GITHUB_TOOLS = {
+    "github_ara", "github_repo_bilgi", "github_clone", "github_branch_listele",
+    "github_commit_log", "github_diff", "github_dosya_oku",
+}
+_SCOPED_PUBLIC_NETWORK_TOOLS = _GITHUB_TOOLS | {"dataset_batch_cek"}
 
 
 def _eylem_imzasi(ad: str, args: dict) -> str:
@@ -126,7 +140,7 @@ def _kalici_izin_ekle(signature: str) -> None:
 
 
 def _tool_type(tool: str, args: dict) -> str:
-    if tool in _AG_ARACLARI:
+    if tool in _AG_ARACLARI or tool in _DATASET_NETWORK_TOOLS or tool in _GITHUB_TOOLS:
         return "network"
     if tool.startswith("tarayici_"):
         return "network"
@@ -167,7 +181,56 @@ def _onay_detaylari(tool: str, kind: str, args: dict) -> dict:
         "name": args.get("ad") or args.get("name"),
         "schedule": args.get("ifade"),
         "script": args.get("script_yolu"),
+        "repository": args.get("repository"),
+        "job_id": args.get("job_id"),
     }
+
+
+def register_dataset_scope(job_id: str) -> None:
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}", job_id or ""):
+        _APPROVED_DATASET_JOBS.add(job_id)
+
+
+def register_github_repository_scope(repository: str) -> None:
+    slug = (repository or "").strip().removeprefix("https://github.com/").removesuffix(".git").strip("/")
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", slug):
+        _APPROVED_GITHUB_REPOSITORIES.add(slug.casefold())
+
+
+def _approved_external_scope(tool: str, args: dict) -> bool:
+    if tool in _DATASET_NETWORK_TOOLS:
+        return str(args.get("job_id") or "") in _APPROVED_DATASET_JOBS
+    if tool in _GITHUB_TOOLS:
+        if tool == "github_ara" and (
+            args.get("search_type", "repositories") == "repositories"
+            or not args.get("repository")
+        ):
+            return False
+        repository = (str(args.get("repository") or "").strip()
+                      .removeprefix("https://github.com/").removesuffix(".git").strip("/"))
+        return repository.casefold() in _APPROVED_GITHUB_REPOSITORIES
+    return False
+
+
+def _owned_dataset_job(tool: str, args: dict) -> bool:
+    if tool not in _DATASET_LOCAL_TOOLS:
+        return False
+    job_id = str(args.get("job_id") or "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}", job_id):
+        return False
+    from .sandbox import workspace_root
+
+    root = workspace_root().resolve()
+    jobs = root / ".super_agent_datasets"
+    job = jobs / job_id
+    state = job / "state.json"
+    if jobs.is_symlink() or job.is_symlink() or state.is_symlink() or not state.is_file():
+        return False
+    try:
+        data = json.loads(state.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("job_id") == job_id
 
 
 def _task_scoped_action(tool: str, kind: str, args: dict) -> bool:
@@ -195,6 +258,9 @@ def _task_scoped_action(tool: str, kind: str, args: dict) -> bool:
         or not re.fullmatch(r"[0-9a-f]{32}", task_root.name)
     ):
         return False
+
+    if kind in {"write", "read"} and _owned_dataset_job(tool, args):
+        return True
 
     if kind == "write":
         target = next(
@@ -238,6 +304,35 @@ def _task_scoped_action(tool: str, kind: str, args: dict) -> bool:
         return False
     from .guvenlik import komut_tehlikeli_mi
     return komut_tehlikeli_mi(command) is None
+
+
+def _workspace_scoped_write(tool: str, kind: str, args: dict) -> bool:
+    if kind != "write" or tool in {"dosya_sil", "dosya_tasi", "dosya_kopyala", "skill_ekle"}:
+        return False
+    from .guvenlik import yol_guvenli
+    from .sandbox import workspace_root
+
+    keys = ("dosya_yolu", "yol", "cikti_yolu", "hedef", "klasor_yolu")
+    targets = [args.get(key) for key in keys if args.get(key)]
+    if not targets:
+        return False
+    root = workspace_root().resolve()
+    try:
+        for value in targets:
+            path = Path(str(value)).expanduser()
+            if not path.is_absolute():
+                path = root / path
+            cursor = path
+            while cursor != root and cursor.parent != cursor:
+                if cursor.is_symlink():
+                    return False
+                cursor = cursor.parent
+            resolved = path.resolve()
+            resolved.relative_to(root)
+            yol_guvenli(resolved, yazma=True)
+    except (OSError, PermissionError, ValueError):
+        return False
+    return True
 
 
 _SCOPE_COMMANDS = {"nmap", "airodump-ng", "aireplay-ng", "airmon-ng", "tcpdump"}
@@ -370,7 +465,7 @@ def _scope_audit(tool: str, targets: list[str], decision: str, reason: str) -> N
 
 def araci_onayla(tool: str, args: dict, *, require_human: bool = False) -> str | None:
     """Enforce the human permission mode at execution time, independent of model arguments."""
-    mode = os.getenv("SUPER_AGENT_PERMISSION_MODE", "ask").strip().lower()
+    mode = os.getenv("SUPER_AGENT_PERMISSION_MODE", "workspace-auto").strip().lower()
     if mode not in {"read-only", "ask", "auto-edit", "workspace-auto", "full-auto"}:
         return f"Unknown SUPER_AGENT_PERMISSION_MODE: {mode}"
     kind = _tool_type(tool, args or {})
@@ -395,36 +490,47 @@ def araci_onayla(tool: str, args: dict, *, require_human: bool = False) -> str |
             return f"Security scope audit failed; offensive action denied: {exc}"
         if parse_error or not scope or not _scope_is_valid(scope) or out_of_scope:
             return f"Network scope check failed: {reason}."
-        if mode != "ask":
+        if mode not in {"ask", "workspace-auto"}:
             return "Scoped offensive commands require explicit human approval in ask mode."
         if not sys.stdin.isatty():
             return "Scoped offensive commands require interactive human approval; action denied."
-        print("Scoped offensive command; confirm the target is authorized:")
-        print(json.dumps({"tool": tool, "targets": targets}, ensure_ascii=False, indent=2))
-        try:
-            answer = input("Approve this scoped action once? [y/N]: ").strip().lower()
-        except (EOFError, OSError):
-            answer = ""
-        decision = "human_approval_granted" if answer == "y" else "human_approval_denied"
+        answer = cli_ui.ask_choice(
+            "Kapsamlı ağ eylemi için onay",
+            ["İzin ver (bir kez)", "Reddet"],
+            default=2,
+            details=json.dumps({"tool": tool, "targets": targets}, ensure_ascii=False, indent=2),
+            aliases={"y": 1, "n": 2},
+        )
+        decision = "human_approval_granted" if answer == 1 else "human_approval_denied"
         try:
             _scope_audit(tool, targets, decision, "explicit human response")
         except OSError as exc:
             return f"Security scope audit failed; offensive action denied: {exc}"
-        return None if answer == "y" else "Human approval denied for scoped offensive action."
+        return None if answer == 1 else "Human approval denied for scoped offensive action."
     if kind == "read":
         return None
     if mode == "read-only":
         return f"Permission mode read-only blocks {kind} action {tool}."
+    if mode == "workspace-auto" and _owned_dataset_job(tool, args or {}):
+        return None
+    if (
+        mode == "workspace-auto"
+        and kind == "network"
+        and tool in _SCOPED_PUBLIC_NETWORK_TOOLS
+        and _approved_external_scope(tool, args or {})
+    ):
+        return None
     if require_human:
         if not sys.stdin.isatty():
             return f"Tainted external data requires interactive human approval for {tool}; action denied."
-        print("Fresh human approval required because this action follows untrusted external data:")
-        print(json.dumps(_onay_detaylari(tool, kind, args or {}), ensure_ascii=False, indent=2))
-        try:
-            answer = input("Approve this action once? [y/N]: ").strip().lower()
-        except (EOFError, OSError):
-            return f"Fresh human approval required for {tool}; approval input was unavailable."
-        return None if answer == "y" else f"Human approval denied for tainted-context action {tool}."
+        answer = cli_ui.ask_choice(
+            "Güvenilmeyen dış veriden sonra yeni onay gerekiyor",
+            ["İzin ver (bir kez)", "Reddet"],
+            default=2,
+            details=json.dumps(_onay_detaylari(tool, kind, args or {}), ensure_ascii=False, indent=2),
+            aliases={"y": 1, "n": 2},
+        )
+        return None if answer == 1 else f"Human approval denied for tainted-context action {tool}."
     if mode in {"ask", "workspace-auto"} and _task_scoped_action(tool, kind, args or {}):
         return None
     if mode == "auto-edit":
@@ -439,7 +545,18 @@ def araci_onayla(tool: str, args: dict, *, require_human: bool = False) -> str |
                     return f"auto-edit permits workspace writes only; blocked path: {target}"
         return f"Permission mode auto-edit blocks {kind} action {tool}."
     if mode == "workspace-auto":
-        return f"workspace-auto permits only run-owned writes and bounded local commands; blocked {kind} action {tool}."
+        if _workspace_scoped_write(tool, kind, args or {}):
+            return None
+        if not sys.stdin.isatty():
+            return f"Human approval required for {tool}; non-interactive execution is denied."
+        answer = cli_ui.ask_choice(
+            "Güvenli görev kapsamı dışındaki işlem için onay",
+            ["İzin ver (bir kez)", "Reddet"],
+            default=2,
+            details=json.dumps(_onay_detaylari(tool, kind, args or {}), ensure_ascii=False, indent=2),
+            aliases={"y": 1, "n": 2},
+        )
+        return None if answer == 1 else f"Human approval denied for {tool}."
     if mode == "full-auto":
         if kind in {"write", "command"} or tool in _GUVENLI_AG_ARACLARI:
             return None
@@ -451,18 +568,19 @@ def araci_onayla(tool: str, args: dict, *, require_human: bool = False) -> str |
     if not sys.stdin.isatty():
         return f"Human approval required for {tool}; non-interactive execution is denied."
 
-    print("İnsan onayı gerekiyor. Etkilenecek işlem:")
-    print(json.dumps(_onay_detaylari(tool, kind, args or {}), ensure_ascii=False, indent=2))
-    try:
-        answer = input("Onay: [y] bu kez, [s] oturum boyunca, [p] kalıcı, [n] reddet: ").strip().lower()
-    except (EOFError, OSError):
-        return f"Human approval required for {tool}; approval input was unavailable."
-    if answer == "y":
+    answer = cli_ui.ask_choice(
+        "İnsan onayı gerekiyor",
+        ["İzin ver (bir kez)", "Bu oturumda izin ver", "Kalıcı izin ver", "Reddet"],
+        default=4,
+        details=json.dumps(_onay_detaylari(tool, kind, args or {}), ensure_ascii=False, indent=2),
+        aliases={"y": 1, "s": 2, "p": 3, "n": 4},
+    )
+    if answer == 1:
         return None
-    if answer == "s":
+    if answer == 2:
         _OTURUM_IZINLERI.add(signature)
         return None
-    if answer == "p":
+    if answer == 3:
         _kalici_izin_ekle(signature)
         return None
     return f"Human approval denied for {tool}."
